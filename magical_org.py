@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import sys
@@ -281,13 +282,16 @@ def restore_backup(src: Path) -> Path:
     keep_dir.mkdir(exist_ok=True)
     before = keep_dir / f"before_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
     tmp = make_backup()
-    os.replace(tmp, before)
+    shutil.move(str(tmp), str(before))  # /tmp and /opt may be different filesystems
     if _conn is not None:
         _conn.close()
         _conn = None
     for suffix in ("-wal", "-shm"):
         Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
-    os.replace(src, DB_PATH)
+    staged = Path(str(DB_PATH) + ".new")
+    shutil.copyfile(src, staged)  # same filesystem as DB_PATH -> atomic replace below
+    os.replace(staged, DB_PATH)
+    Path(src).unlink(missing_ok=True)
     _data = None
     _snap.update(counter=None, settings=None, admins=set(), channels={}, trades={})
     db()  # load the restored database into memory
@@ -2777,6 +2781,12 @@ def main():
     app.add_error_handler(on_error)
     db()  # open the database (and import data.json on first run)
     try:
+        # Python 3.14+: no implicit event loop; create one for python-telegram-bot 21.x
+        import asyncio
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
         app.run_polling()
     finally:
         try:
