@@ -13,7 +13,6 @@ import os
 import re
 import shutil
 import signal
-import sqlite3
 import sys
 import tempfile
 import time
@@ -36,6 +35,9 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 import chart
+import liquidation
+import store
+import strategy
 import trading
 from trading import fmt_price, fmt_r, fmt_rr, fmt_step
 
@@ -54,10 +56,8 @@ def B(text: str, cb: str) -> InlineKeyboardButton:
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-# Owners come from .env. Extra admins (managed from the bot) live in the SQLite database.
+# Owners come from .env. Extra admins (managed from the bot) live in the PostgreSQL database.
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x}
-DATA_FILE = os.getenv("DATA_FILE", "data.json")   # legacy JSON store, imported once
-DB_FILE = os.getenv("DB_FILE", "data.db")         # SQLite database (channels, trades, settings)
 BASE_DIR = Path(__file__).resolve().parent
 
 
@@ -66,8 +66,6 @@ def _path(p: str) -> Path:
     return pp if pp.is_absolute() else BASE_DIR / pp
 
 
-DB_PATH = _path(DB_FILE)
-LEGACY_PATH = _path(DATA_FILE)
 TZ = ZoneInfo(trading.TIMEZONE)
 BOT_NAME = "magical_org"
 START_TS = time.time()
@@ -75,9 +73,10 @@ LAST_TICK = 0.0
 BOT = None  # telegram.Bot, set in post_init
 
 
-# ====================== Storage (SQLite) ======================
-# The whole state is kept in memory as a dict (fast reads) and every save() writes only
-# the rows that changed to SQLite, so channels, positions and trade history survive restarts.
+# ====================== Storage (PostgreSQL, see store.py) ======================
+# The whole state is kept in memory as a dict (fast reads). Every save() works out which rows changed
+# and queues only those for a background writer (one transaction per save), so the bot never waits for
+# the database and channels, positions and trade history survive restarts.
 
 DEFAULTS = {
     "channels": [],
@@ -85,6 +84,7 @@ DEFAULTS = {
     "admins": [],
     "trade_counter": 0,
     "settings": {"reward_on": True, "reward_every": 1, "be_after": 0, "poll_seconds": 5,
+                 "silent_sl_after_reward": True,  # SL after the 1st reward: no channel post, still closed (SL) here
                  "auto_on": False, "auto_time": "21:00", "auto_mode": "always",
                  "auto_last_ts": "", "auto_last_date": "",
                  "backup_on": False, "backup_every_days": 7, "backup_last_ts": "",
@@ -94,47 +94,26 @@ DEFAULTS = {
                  "near_on": False, "near_pct": 30, "near_basis": "sl",
                  "tp_cancel_on": False, "tp_cancel_mode": "delete", "opp_cancel_on": True,
                  "img_tf": "15m",
-                 "owners_extra": [], "see_all": [], "names": {}},
+                 "owners_extra": [], "see_all": [], "names": {},
+                 "online_msg_on": True, "online_msg_last_ts": 0,
+                 "price_sources": {}, "src_pair": "BTCUSDT",
+                 "st1_on": False, "st1_channel": "", "st1_channels": [], "st1_balance": 1000.0, "st1_risk_pct": 1.0, "st1_pairs": ["BTCUSDT"],
+                 "st1_start": "15:30", "st1_end": "18:30", "st1_min_rows": 5, "st1_liq_every": 300, "st1_done": {}},
 }
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS channels (key TEXT PRIMARY KEY, pos INTEGER NOT NULL, data TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS trades (
-    id INTEGER PRIMARY KEY, channel TEXT, status TEXT, closed_at TEXT, data TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
-CREATE INDEX IF NOT EXISTS idx_trades_channel ON trades(channel);
-"""
-
 _data = None
-_conn = None
-_snap = {"counter": None, "settings": None, "admins": set(), "channels": {}, "trades": {}}
-
-
-def get_conn() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-        _conn.execute("PRAGMA journal_mode=WAL")
-        _conn.execute("PRAGMA synchronous=NORMAL")
-        _conn.executescript(_SCHEMA)
-        _conn.commit()
-    return _conn
+_snap = {"counter": None, "settings": None, "admins": set(), "channels": {}, "trades": {}, "st": {}, "full_at": 0.0}
+_LIVE_STATUS = ("waiting", "pending", "open")
+FULL_SAVE_EVERY = 20.0   # seconds: closed trades are re-checked for edits at most this often
 
 
 def _dump(o) -> str:
     return json.dumps(o, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _kv_get(key: str, default: str) -> str:
-    r = get_conn().execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
-    return r[0] if r else default
-
-
 def _normalize(d: dict):
     st = d.get("settings") or {}
+    d["settings"] = st
     if "reward_every" not in st and st.get("reward_steps"):  # migrate old list -> interval
         st["reward_every"] = float(min(st["reward_steps"]))
     if "img_events" not in st and "img_on" in st:  # migrate old single "entry image" switch
@@ -153,40 +132,30 @@ def _normalize(d: dict):
 
 def _load() -> dict:
     global _data
-    c = get_conn()
-    initialized = c.execute("SELECT 1 FROM kv WHERE key='initialized'").fetchone()
-    migrated = False
-    if initialized:
-        ch_rows = [r[0] for r in c.execute("SELECT data FROM channels ORDER BY pos")]
-        tr_rows = c.execute("SELECT id, data FROM trades ORDER BY id").fetchall()
-        data = {
-            "trade_counter": int(_kv_get("trade_counter", "0")),
-            "settings": json.loads(_kv_get("settings", "{}")),
-            "admins": [r[0] for r in c.execute("SELECT user_id FROM admins ORDER BY rowid")],
-            "channels": [json.loads(x) for x in ch_rows],
-            "trades": [json.loads(r[1]) for r in tr_rows],
-        }
-        # snapshot = what is on disk right now, so save() only writes real changes
-        _snap["counter"] = str(data["trade_counter"])
-        _snap["settings"] = _kv_get("settings", "{}")
-        _snap["admins"] = set(data["admins"])
-        _snap["channels"] = {json.loads(x)["key"]: (i, x) for i, x in enumerate(ch_rows)}
-        _snap["trades"] = {r[0]: r[1] for r in tr_rows}
-    else:
-        data = {}
-        if LEGACY_PATH.exists():  # one-time import of the old data.json
-            with open(LEGACY_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            migrated = True
+    raw = store.load()
+    kv = raw["kv"]
+    initialized = bool(kv.get("initialized"))
+    data = {
+        "trade_counter": int(kv.get("trade_counter") or 0),
+        "settings": kv.get("settings") or {},
+        "admins": [int(x) for x in raw["admins"]],
+        "channels": raw["channels"],
+        "trades": raw["trades"],
+    }
     _normalize(data)
     _data = data
-    if not initialized:
+    # snapshot = what is in the database right now, so save() only writes real changes
+    _snap["counter"] = str(int(kv.get("trade_counter") or 0)) if initialized else None
+    _snap["settings"] = _dump(kv.get("settings") or {}) if initialized else None
+    _snap["admins"] = set(data["admins"]) if initialized else set()
+    _snap["channels"] = {c["key"]: (i, _dump(c)) for i, c in enumerate(raw["channels"])}
+    _snap["trades"] = {t["id"]: _dump(t) for t in raw["trades"]}
+    _snap["st"] = {t["id"]: t.get("status") for t in raw["trades"]}
+    _snap["full_at"] = time.monotonic()
+    if not initialized:  # brand-new database: write the defaults once
         save()
-        c.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('initialized', '1')")
-        c.commit()
-        if migrated:
-            os.replace(LEGACY_PATH, str(LEGACY_PATH) + ".migrated")
-            log.warning("data.json imported into %s", DB_PATH)
+        store.flush()
+        store.set_kv_now("initialized", True)
     return data
 
 
@@ -196,104 +165,76 @@ def db() -> dict:
     return _data
 
 
-def save():
+def save(full: bool = False):
+    """Queue every changed row for the background writer (one transaction); returns at once.
+    To stay fast with a long history, closed trades are only re-checked every FULL_SAVE_EVERY seconds
+    (or when full=True: shutdown, backup); live trades and every status change are always written."""
     d = db()
-    c = get_conn()
+    full = full or time.monotonic() - _snap["full_at"] > FULL_SAVE_EVERY
     cnt = str(d["trade_counter"])
     st = _dump(d["settings"])
     adm = set(d["admins"])
     ch_now = {ch["key"]: (i, _dump(ch)) for i, ch in enumerate(d["channels"])}
-    tr_now = {t["id"]: _dump(t) for t in d["trades"]}
-    with c:  # one transaction
-        if cnt != _snap["counter"]:
-            c.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('trade_counter', ?)", (cnt,))
-        if st != _snap["settings"]:
-            c.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('settings', ?)", (st,))
-        for uid in adm - _snap["admins"]:
-            c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (uid,))
-        for uid in _snap["admins"] - adm:
-            c.execute("DELETE FROM admins WHERE user_id=?", (uid,))
-        for k, v in ch_now.items():
-            if _snap["channels"].get(k) != v:
-                c.execute("INSERT INTO channels(key, pos, data) VALUES(?,?,?) "
-                          "ON CONFLICT(key) DO UPDATE SET pos=excluded.pos, data=excluded.data",
-                          (k, v[0], v[1]))
-        for k in set(_snap["channels"]) - set(ch_now):
-            c.execute("DELETE FROM channels WHERE key=?", (k,))
-        for t in d["trades"]:
-            js = tr_now[t["id"]]
-            if _snap["trades"].get(t["id"]) != js:
-                c.execute("INSERT INTO trades(id, channel, status, closed_at, data) VALUES(?,?,?,?,?) "
-                          "ON CONFLICT(id) DO UPDATE SET channel=excluded.channel, status=excluded.status, "
-                          "closed_at=excluded.closed_at, data=excluded.data",
-                          (t["id"], t.get("channel"), t.get("status"), t.get("closed_at"), js))
-        for tid in set(_snap["trades"]) - set(tr_now):
-            c.execute("DELETE FROM trades WHERE id=?", (tid,))
-    _snap.update(counter=cnt, settings=st, admins=adm, channels=ch_now, trades=tr_now)
+    tr_now, st_now = {}, {}
+    for t in d["trades"]:
+        i, stt = t["id"], t.get("status")
+        st_now[i] = stt
+        if full or stt in _LIVE_STATUS or i not in _snap["trades"] or _snap["st"].get(i) != stt:
+            tr_now[i] = _dump(t)
+        else:
+            tr_now[i] = _snap["trades"][i]
+    ops = []
+    if cnt != _snap["counter"]:
+        ops.append(store.op_kv("trade_counter", cnt))
+    if st != _snap["settings"]:
+        ops.append(store.op_kv("settings", st))
+    ops += [store.op_admin_add(uid) for uid in adm - _snap["admins"]]
+    ops += [store.op_admin_del(uid) for uid in _snap["admins"] - adm]
+    for k, v in ch_now.items():
+        if _snap["channels"].get(k) != v:
+            ops.append(store.op_channel_upsert(k, v[0], v[1]))
+    ops += [store.op_channel_del(k) for k in set(_snap["channels"]) - set(ch_now)]
+    for t in d["trades"]:
+        js = tr_now[t["id"]]
+        if _snap["trades"].get(t["id"]) != js:
+            ops.append(store.op_trade_upsert(t, js))
+    ops += [store.op_trade_del(tid) for tid in set(_snap["trades"]) - set(tr_now)]
+    if ops:
+        store.submit(ops)
+    _snap.update(counter=cnt, settings=st, admins=adm, channels=ch_now, trades=tr_now, st=st_now,
+                 full_at=time.monotonic() if full else _snap["full_at"])
 
 
 def make_backup() -> Path:
-    """Consistent copy of the live database in a temp file (caller deletes it)."""
-    save()
-    fd, tmp = tempfile.mkstemp(suffix=".db")
+    """Consistent snapshot of the whole database in a temp .json.gz file (caller deletes it)."""
+    save(full=True)
+    store.flush()
+    fd, tmp = tempfile.mkstemp(suffix=".json.gz")
     os.close(fd)
-    dst = sqlite3.connect(tmp)
-    try:
-        get_conn().backup(dst)
-    finally:
-        dst.close()
-    return Path(tmp)
+    return store.export_to(Path(tmp))
 
 
 # ---------- restore ----------
-_REQUIRED_TABLES = {"kv", "admins", "channels", "trades"}
-
 
 def inspect_backup(path: Path) -> dict:
     """Validate an uploaded backup. Returns counts, raises ValueError if it is not usable."""
-    with open(path, "rb") as f:
-        if f.read(16) != b"SQLite format 3\x00":
-            raise ValueError("این فایل دیتابیس SQLite نیست.")
-    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise ValueError("فایل بکاپ خراب است (integrity check).")
-        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not _REQUIRED_TABLES <= tables:
-            raise ValueError("این فایل بکاپ magical_org نیست (جدول‌ها ناقص‌اند).")
-        if not c.execute("SELECT 1 FROM kv WHERE key='initialized'").fetchone():
-            raise ValueError("بکاپ خالی یا ناقص است.")
-        st = dict(c.execute("SELECT status, COUNT(*) FROM trades GROUP BY status").fetchall())
-        return {
-            "channels": c.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
-            "admins": c.execute("SELECT COUNT(*) FROM admins").fetchone()[0],
-            "trades": sum(st.values()),
-            "active": st.get("pending", 0) + st.get("open", 0),
-        }
-    finally:
-        c.close()
+    return store.inspect(path)
 
 
 def restore_backup(src: Path) -> Path:
-    """Swap the live database with `src`. The current data is saved first; returns that copy."""
-    global _conn, _data
-    save()
+    """Replace the live database with `src`. The current data is saved first; returns that copy."""
+    global _data
+    store.read_backup(src)  # validate before touching anything
+    save(full=True)
     keep_dir = BASE_DIR / "backups"
     keep_dir.mkdir(exist_ok=True)
-    before = keep_dir / f"before_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+    before = keep_dir / f"before_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json.gz"
     tmp = make_backup()
-    shutil.move(str(tmp), str(before))  # /tmp and /opt may be different filesystems
-    if _conn is not None:
-        _conn.close()
-        _conn = None
-    for suffix in ("-wal", "-shm"):
-        Path(str(DB_PATH) + suffix).unlink(missing_ok=True)
-    staged = Path(str(DB_PATH) + ".new")
-    shutil.copyfile(src, staged)  # same filesystem as DB_PATH -> atomic replace below
-    os.replace(staged, DB_PATH)
+    shutil.move(str(tmp), str(before))
+    store.restore_from(src)
     Path(src).unlink(missing_ok=True)
     _data = None
-    _snap.update(counter=None, settings=None, admins=set(), channels={}, trades={})
+    _snap.update(counter=None, settings=None, admins=set(), channels={}, trades={}, st={}, full_at=0.0)
     db()  # load the restored database into memory
     return before
 
@@ -340,7 +281,12 @@ def mine(t, uid) -> bool:
 
 
 def my_trades(uid) -> list:
-    return [t for t in trades() if mine(t, uid)]
+    """Manual trades of admin `uid`. Auto-trading trades live only in the auto-trading panel."""
+    return [t for t in trades() if mine(t, uid) and not t.get("auto")]
+
+
+def auto_trades() -> list:
+    return [t for t in trades() if t.get("auto")]
 
 
 def _uid(update):
@@ -352,7 +298,7 @@ def active_trades(channel_key: str = None, uid=None) -> list:
     """uid=None -> every admin's trades (price monitor, channel checks); uid=<id> -> only theirs."""
     return [t for t in trades() if t["status"] in ("waiting", "pending", "open")
             and (channel_key is None or t["channel"] == channel_key)
-            and (uid is None or mine(t, uid))]
+            and (uid is None or (mine(t, uid) and not t.get("auto")))]
 
 
 def _ref_price(t):
@@ -497,8 +443,8 @@ LOCK = asyncio.Lock()
 esc = html.escape
 
 # <pre> block (monospace, one block). The home screen also has a copy button for all lines.
-SIGNAL_FORMAT = "<pre>BTC\nInt\nTp\nSl\nCancel\nRiskFree</pre>"
-SIGNAL_TEXT = "BTC\nInt\nTp\nSl\nCancel\nRiskFree"  # exactly what the copy button puts on the clipboard
+SIGNAL_FORMAT = "<pre>BTC\nInt -\nTp\nSl\nCancel\nRiskFree</pre>"
+SIGNAL_TEXT = "BTC\nInt -\nTp\nSl\nCancel\nRiskFree"  # exactly what the copy button puts on the clipboard
 SIGNAL_EXAMPLE = "<pre>btc\nInt81000\nTp87000\nSl80000\nCancel84000\nRiskFree83000</pre>"
 
 HELP = (
@@ -512,6 +458,10 @@ HELP = (
     "• <code>Cancel</code> اختیاری است (خالی = غیرفعال): اگر پندینگ فعال نشده و قیمت از Cancel رد شود، پندینگ کنسل می‌شود.\n"
     "• <code>RiskFree</code> اختیاری است (خالی = غیرفعال): وقتی پوزیشن باز است و قیمت به RiskFree برسد، "
     "SL به Entry منتقل می‌شود (ریسک‌فری) و در کانال اعلام می‌شود. اگر تنظیم شود، جایگزین Break-even بر اساس R است. باید بین Entry و TP باشد.\n"
+    "• <b>ورود مارکت</b>: اگر جلوی <code>Int</code> همان <code>-</code> قالب را بگذاری، "
+    "بات با قیمت لحظه‌ای همان موقع وارد می‌شود، بدون پندینگ. اگر <code>-</code> را پاک کنی و عدد بنویسی مثل قبل پندینگ است. "
+    "در پیش‌نمایش هم دکمه‌ی «⚡ ورود مارکت» هست. Cancel در مارکت نادیده گرفته می‌شود.\n"
+    "نمونه‌ی مارکت:\n<pre>btc\nInt -\nTp87000\nSl80000</pre>\n"
     "• جهت (LONG/SHORT) و Risk/Reward خودکار محاسبه می‌شود.\n"
     "• پیش‌نمایش می‌آید؛ کانال را انتخاب کن تا خود بات در آن کانال پست بگذارد.\n• بات باید در کانال <b>ادمین</b> با دسترسی «ارسال پست» باشد.\n\n"
     "<b>چرخه‌ی معامله</b>\n"
@@ -569,8 +519,9 @@ def home_kb(uid=None):
     return M(copy_row + [
         [B("📈 عملکرد", "menu:stats"), B("📺 کانال‌ها", "menu:channels")],
         [B("⚙️ تنظیمات", "menu:settings")] + ([B("🛡 پنل ادمین", "adm:home")] if uid is not None and is_owner(uid) else []),
-        [B("❓ راهنما", "menu:help")],
-    ])
+    ] + ([[B("🔥 لیکوئیدیشن", "liq:BTC"), B("◈ اتوتریدینگ", "st1:home")], [B("❓ راهنما", "menu:help")]]
+         if uid is not None and is_owner(uid) else
+         [[B("🔥 لیکوئیدیشن", "liq:BTC"), B("❓ راهنما", "menu:help")]]))
 
 
 def back_kb():
@@ -627,6 +578,174 @@ async def view_home(update):
 
 async def view_help(update):
     await show(update, HELP, back_kb())
+
+
+_BG_TASKS = set()
+
+
+_LIQ_BUSY = set()   # chat ids with a fetch in progress (a second press is ignored, so nobody can spam it)
+
+
+def liq_kb(coin: str, rng: str = None):
+    rng = rng if rng in liquidation.RANGES else liquidation.DEFAULT_RANGE
+    return M([[B(f"{liquidation.PAIRS.get(coin, coin)}  ▾", f"liq:{coin}:{rng}:c"),
+               B(f"{liquidation.RANGES[rng].title()}  ▾", f"liq:{coin}:{rng}:m")],
+              [B("↓ دریافت", f"liq:{coin}:{rng}:g"), B("⚙ تنظیمات", f"liq:{coin}:{rng}:s")],
+              [B("‹ بازگشت", "menu:home")]])
+
+
+def liq_settings_text(note: str = "") -> str:
+    st = liquidation.cookies_status()
+    if st["count"]:
+        exp = ""
+        if st["expires"]:
+            exp = " · تا " + datetime.fromtimestamp(st["expires"], ZoneInfo(liquidation.TIMEZONE or "UTC")).strftime("%Y-%m-%d %H:%M")
+        acct = f"✓ کوکی ثبت شده ({st['count']} مورد{exp})"
+    else:
+        acct = "✕ کوکی ثبت نشده"
+    return ("⚙ <b>تنظیمات CoinGlass</b>\n\n"
+            f"حساب: <b>{acct}</b>\n"
+            f"منطقه‌ی زمانی چارت: <b>{esc(liquidation.TIMEZONE or 'UTC')}</b>\n\n"
+            "<i>کوکی‌های حساب CoinGlass را (خروجی JSON افزونه‌ی Cookie یا متن کوکی مرورگر) "
+            "با «ثبت کوکی» بفرست؛ ربات با آن وارد حساب می‌شود.</i>" + (f"\n\n{note}" if note else ""))
+
+
+def liq_settings_kb(coin: str, rng: str):
+    return M([[B("🍪 ثبت کوکی", f"liq:{coin}:{rng}:k"), B("🗑 حذف کوکی", f"liq:{coin}:{rng}:x")],
+              [B("🧪 تست ورود", f"liq:{coin}:{rng}:t")],
+              [B("‹ بازگشت", f"liq:{coin}:{rng}")]])      # no suffix = the liquidation menu again
+
+
+def liq_coin_kb(coin: str, rng: str):
+    """Symbol 'dropdown': the keyboard is swapped for the list of symbols; picking one returns to the normal keyboard."""
+    btns = [B(("✓ " if c == coin else "") + liquidation.PAIRS[c], f"liq:{c}:{rng}") for c in liquidation.COINS]
+    return M([btns[:3], btns[3:], [B("‹ بستن", f"liq:{coin}:{rng}:b")]])
+
+
+def liq_range_kb(coin: str, rng: str):
+    """The 'dropdown': the keyboard is swapped for the list of ranges; picking one returns to the normal keyboard."""
+    btns = [B(("✓ " if k == rng else "") + v.title(), f"liq:{coin}:{k}") for k, v in liquidation.ranges().items()]
+    return M([btns[i:i + 3] for i in range(0, len(btns), 3)] + [[B("‹ بستن", f"liq:{coin}:{rng}:b")]])
+
+
+def liq_loading_kb():
+    return M([[B("◌ در حال دریافت…", "liq:wait")]])
+
+
+def _liq_head(coin: str, rng: str) -> str:
+    return f"◆ <b>لیکوئیدیشن {esc(liquidation.pair_label(coin))}</b> · {esc(liquidation.EXCHANGE)}\n◷ Range: <b>{liquidation.RANGES[rng]}</b>"
+
+
+def _liq_idle_text(coin: str, rng: str) -> str:
+    return _liq_head(coin, rng)
+
+
+_LIQ_STAGES = ((0, "○ شروع کار"), (15, "◔ بارگذاری صفحه‌ی CoinGlass"), (50, "◑ تنظیم بازه"),
+               (75, "◕ خواندن سطح‌ها"), (90, "● آماده‌سازی نتیجه"))
+
+
+def _liq_progress_text(coin: str, rng: str, pct: int, base: int, tick: int, queued: bool) -> str:
+    stage = "◷ در صف؛ یک درخواست دیگر در حال انجام است" if queued else \
+        [t for lim, t in _LIQ_STAGES if base >= lim][-1]
+    filled = max(0, min(10, pct // 10))
+    bar = "▰" * filled + "▱" * (10 - filled)
+    spinner = "◐◓◑◒"[tick % 4]
+    return (f"{_liq_head(coin, rng)}\n\n{spinner} <b>درخواستت در حال انجام است</b>\n"
+            f"<code>{bar} {pct}%</code>\n{stage}…")
+
+
+async def _liq_edit(update, text: str, kb):
+    """Edit only; never sends a new message (used by the progress ticker)."""
+    try:
+        await update.callback_query.edit_message_text(
+            text=text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        pass
+
+
+async def _liq_show(update, text: str, kb):
+    """A result too long for one Telegram message arrives as two: the first replaces the menu message,
+    the second (with the buttons) comes right below it."""
+    first, sep, rest = text.partition("\n" + liquidation.SPLIT + "\n")
+    if not sep:
+        await show(update, text, kb)
+        return
+    await show(update, first)
+    await say(update, rest, kb)
+
+
+async def _liq_result(data: dict) -> str:
+    """The result message, with the live price from the bot's own price sources in the middle."""
+    try:
+        price = await trading.get_price(liquidation.pair_label(data["coin"]))
+    except Exception:
+        log.exception("liquidation: live price failed")
+        price = None
+    return liquidation.render(data, price)
+
+
+async def _liq_job(update, coin: str, force: bool, rng: str, cid):
+    state = {"pct": 0}
+
+    def step(p: int):
+        state["pct"] = max(state["pct"], p)
+
+    queued0 = liquidation.busy()
+
+    async def ticker():
+        shown, n = 0, 0
+        while True:
+            await asyncio.sleep(2.5)
+            n += 1
+            base = state["pct"]
+            nxt = next((t for t in (15, 50, 75, 90, 100) if t > base), 100)
+            shown = min(max(shown, base) + 3, nxt - 1)
+            queued = queued0 and base == 0
+            await _liq_edit(update, _liq_progress_text(coin, rng, 0 if queued else shown, base, n, queued),
+                            liq_loading_kb())
+
+    tick = asyncio.create_task(ticker())
+
+    async def stop():
+        tick.cancel()
+        await asyncio.gather(tick, return_exceptions=True)
+
+    try:
+        data = await liquidation.get(coin, force, rng, on_step=step)
+        text = await _liq_result(data)
+        await stop()
+        await _liq_show(update, text, liq_kb(coin, rng))
+    except liquidation.LiqError as ex:
+        await stop()
+        await show(update, f"{_liq_head(coin, rng)}\n\n✕ {esc(str(ex))}", liq_kb(coin, rng))
+    except Exception:
+        await stop()
+        log.exception("liquidation view failed")
+        await show(update, "✕ خطای ناشناخته در دریافت لیکوئیدیشن.", liq_kb(coin, rng))
+    finally:
+        tick.cancel()
+        _LIQ_BUSY.discard(cid)
+
+
+async def view_liquidation(update, coin: str = "BTC", fetch: bool = False, rng: str = None):
+    """Without fetch: only the selection screen (no data is requested). With fetch: runs in the background with a live progress message."""
+    coin = coin.upper() if coin.upper() in liquidation.COINS else "BTC"
+    rng = rng if rng in liquidation.RANGES else liquidation.DEFAULT_RANGE
+    if not fetch:
+        await show(update, _liq_idle_text(coin, rng), liq_kb(coin, rng))
+        return
+    hit = liquidation.peek(coin, True, rng)
+    if hit:                                    # fresh result already cached: no waiting screen needed
+        await _liq_show(update, await _liq_result(hit), liq_kb(coin, rng))
+        return
+    cid = update.effective_chat.id
+    if cid in _LIQ_BUSY:                       # one request at a time per chat
+        return
+    _LIQ_BUSY.add(cid)
+    await show(update, _liq_progress_text(coin, rng, 0, 0, 0, liquidation.busy()), liq_loading_kb())
+    task = asyncio.create_task(_liq_job(update, coin, True, rng, cid))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
 
 
 async def view_channels(update):
@@ -707,7 +826,7 @@ async def view_trades(update, page: int = 0, kind: str = "a", notice: str = ""):
             body.append("   ·   ".join(extra))
         blocks.append(head + "\n" + "\n".join(body))
 
-        # buttons: [name] [Send Pic] [break-even] [close]   /   [name] [Send Pic] [cancel]
+        # buttons: open: [name] [Send Pic] [break-even] [close]   /   pending & waiting: [name] [Market] [cancel]
         name = edit_button(t, f"#{t['id']} {t['symbol']} {arrow}", kind)
         pic = B("Send Pic", f"tr:pic:{t['id']}:{kind}")
         if is_open:
@@ -715,9 +834,11 @@ async def view_trades(update, page: int = 0, kind: str = "a", notice: str = ""):
                   else B("Break-even", f"tr:be:{t['id']}:{kind}"))
             kb.append([name, pic, be, B("Close", f"tr:close:{t['id']}:{kind}")])
         elif waiting:  # not in the channel yet: no picture, cancel silently
-            kb.append([name, B("Cancel", f"tr:cancel:{t['id']}:{kind}")])
+            kb.append([name, B("⚡ Market", f"tr:mkt:{t['id']}:{kind}"),
+                       B("Cancel", f"tr:cancel:{t['id']}:{kind}")])
         else:
-            kb.append([name, pic, B("Cancel", f"tr:cancel:{t['id']}:{kind}")])
+            kb.append([name, B("⚡ Market", f"tr:mkt:{t['id']}:{kind}"),
+                       B("Cancel", f"tr:cancel:{t['id']}:{kind}")])
     if pages > 1:
         kb.append([B("‹", f"trp:{max(page - 1, 0)}:{kind}"), B(f"{page + 1}/{pages}", "noop"),
                    B("›", f"trp:{min(page + 1, pages - 1)}:{kind}")])
@@ -821,14 +942,19 @@ async def view_settings(update):
         f"⇅ SL به Entry  ·  <b>{be}</b>\n"
         f"◷ گزارش خودکار  ·  <b>{_auto_brief(s)}</b>\n"
         f"◷ تنظیمات پندینگ  ·  <b>{_pend_brief(s)}</b>\n"
-        f"▣ عکس پست‌ها  ·  <b>{_img_brief(s)}</b>"
-        "</blockquote>"
+        f"▣ عکس پست‌ها  ·  <b>{_img_brief(s)}</b>\n"
+        f"🤫 استاپ بعد از ریوارد (بدون پست)  ·  <b>{'روشن' if s.get('silent_sl_after_reward', True) else 'خاموش'}</b>"
+        "</blockquote>\n"
+        "<i>اگر قیمت به اولین ریوارد برسد و بعد به استاپ برگردد، در کانال پستی نمی‌آید؛ "
+        "ولی در ربات معامله با SL بسته حساب می‌شود.</i>"
     )
     kb = M([
         [B(f"{ON if s['reward_on'] else OFF} پست ریوارد", "set:rewtoggle"),
          B("◇ فاصله‌ی ریوارد", "set:rewards")],
         [B("⇅ Break-even", "set:be"), B("◷ گزارش خودکار", "menu:auto")],
         [B("◷ تنظیمات پندینگ", "set:pend"), B("▣ عکس پست‌ها", "set:img")],
+        [B(f"{ON if s.get('silent_sl_after_reward', True) else OFF} استاپ بعد از ریوارد بدون پست",
+           "set:slsilent")],
     ] + ([[B(f"👁 دیدن و مدیریت معاملات همه: {'روشن ✓' if sees_all(update.effective_user.id) else 'خاموش ✗'}",
              "set:seeall")]] if is_owner(update.effective_user.id) else []) + [
         [B("‹ بازگشت", "menu:home")],
@@ -950,14 +1076,1045 @@ async def view_admin(update):
     rows = [[B("◎ ادمین‌ها", "adm:list"), B("▤ وضعیت سیستم", "adm:status")]]
     if owner:
         rows.append([B("▦ بکاپ و ریستور", "adm:bk"), B("⟳ فاصله‌ی چک قیمت", "adm:poll")])
+        rows.append([B("◈ منابع قیمت", "adm:src")])
         rows.append([B("⌫ پاکسازی تاریخچه", "adm:purge"), B("↻ ریستارت بات", "adm:restart")])
+    if owner:
+        on = settings().get("online_msg_on", True)
+        rows.append([B(f"{ON if on else OFF} 🔔 پیام «بات آنلاین شد»", "adm:onlinetog")])
     rows.append([B("‹ بازگشت", "menu:home")])
     await show(update, text, M(rows))
 
 
+
+# ---------- Auto-trading: «استراتژی اول نقدینگی» ----------
+
+def _st1_inside() -> bool:
+    s = settings()
+    now = datetime.now(strategy.TZ)
+    a, b = strategy.window(now, s["st1_start"], s["st1_end"])
+    return a <= now < b
+
+
+# ----- auto-trading statistics (one signal = one row, even when it was posted to many channels) -----
+
+_SPARK = "▁▂▃▄▅▆▇█"
+_OUT_LABEL = {"tp": "TP", "sl": "SL", "be": "BE", "manual": "دستی"}
+
+
+def _usd(x: float) -> str:
+    sign = "+" if x > 0.004 else ("−" if x < -0.004 else "")
+    return f"{sign}${abs(x):,.2f}"
+
+
+def _pct_cap(r_total: float, risk_pct: float) -> str:
+    v = r_total * risk_pct
+    sign = "+" if v > 0.004 else ("−" if v < -0.004 else "")
+    return f"{sign}{abs(v):.2f}%"
+
+
+def _spark(vals: list) -> str:
+    if len(vals) < 2:
+        return ""
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-9:
+        return _SPARK[3] * len(vals)
+    return "".join(_SPARK[min(7, int((v - lo) / (hi - lo) * 7.999))] for v in vals)
+
+
+def _st1_signals() -> list:
+    """Auto-trading trades grouped by signal. The same signal posted to N channels is N trades;
+    here it counts once. Each item: {"rep": trade, "all": [trades]}."""
+    rank = {"closed": 0, "open": 1, "pending": 2, "waiting": 3, "cancelled": 4}
+    groups = {}
+    for t in auto_trades():
+        day = t.get("day") or (t.get("created_at") or "")[:10]
+        k = (t["pair"], t["side"], round(float(t["entry"]), 8), round(float(t["tp"]), 8),
+             round(float(t["sl"]), 8), str(day))
+        groups.setdefault(k, []).append(t)
+    out = []
+    for g in groups.values():
+        g.sort(key=lambda x: rank.get(x["status"], 9))
+        out.append({"rep": g[0], "all": g})
+    out.sort(key=lambda x: x["rep"].get("created_at") or "")
+    return out
+
+
+def _st1_calc() -> dict:
+    s = settings()
+    bal = float(s.get("st1_balance") or 1000)
+    rp = float(s.get("st1_risk_pct") or 1)
+    usd_r = bal * rp / 100
+    sigs = _st1_signals()
+    reps = [g["rep"] for g in sigs]
+    closed = sorted([t for t in reps if t["status"] == "closed" and t.get("result_r") is not None],
+                    key=lambda t: t.get("closed_at") or "")
+    rs = [float(t["result_r"]) for t in closed]
+    wins = [r for r in rs if r > 0.005]
+    losses = [r for r in rs if r < -0.005]
+    cum, eq, peak, mdd = 0.0, [0.0], 0.0, 0.0
+    for r in rs:
+        cum += r
+        eq.append(cum)
+        peak = max(peak, cum)
+        mdd = max(mdd, peak - cum)
+    best_streak = worst_streak = cur = 0
+    for r in rs:
+        if r > 0.005:
+            cur = cur + 1 if cur > 0 else 1
+        elif r < -0.005:
+            cur = cur - 1 if cur < 0 else -1
+        else:
+            cur = 0
+        best_streak = max(best_streak, cur)
+        worst_streak = min(worst_streak, cur)
+    return dict(bal=bal, rp=rp, usd_r=usd_r, sigs=sigs, reps=reps, closed=closed, rs=rs,
+                wins=wins, losses=losses, total=sum(rs), eq=eq, mdd=mdd, cur=cur,
+                best_streak=best_streak, worst_streak=-worst_streak,
+                open=[t for t in reps if t["status"] == "open"],
+                pend=[t for t in reps if t["status"] in ("waiting", "pending")],
+                cancelled=[t for t in reps if t["status"] == "cancelled"])
+
+
+def _st1_stats() -> str:
+    """Compact result block for the auto-trading panel (signals counted once)."""
+    c = _st1_calc()
+    if not c["reps"]:
+        return ""
+    rs = c["rs"]
+    line = (f"◷ پندینگ <b>{len(c['pend'])}</b>   ● باز <b>{len(c['open'])}</b>   ▣ بسته <b>{len(rs)}</b>")
+    if rs:
+        wr = round(len(c["wins"]) / len(rs) * 100)
+        line += (f"\n∑ <b>{fmt_r(c['total'])}</b>  ·  <b>{_usd(c['total'] * c['usd_r'])}</b>"
+                 f"  ·  ◎ Win Rate <b>{wr}%</b>")
+    return f"<b>نتیجه</b>\n<blockquote>{line}</blockquote>\n\n"
+
+
+def _bq(lines: list) -> str:
+    return "<blockquote expandable>" + "\n".join(lines) + "</blockquote>"
+
+
+def _pair_label(pair: str) -> str:
+    return trading.normalize_pair(pair)[1] or pair
+
+
+def _st1_report() -> str:
+    c = _st1_calc()
+    usd_r, bal, rp = c["usd_r"], c["bal"], c["rp"]
+    rs, total = c["rs"], c["total"]
+    n = len(rs)
+    sigs = c["sigs"]
+    head = [
+        "◈ <b>آمار اتوتریدینگ</b>",
+        "━━━━━━━━━━━━━━",
+    ]
+    if not sigs:
+        return "\n".join(head) + "\n\nهنوز سیگنالی از اتوتریدینگ ثبت نشده است.\n" \
+               f"<i>ریسک فعلی: {pct(rp)}٪ از ${bal:,.0f}  (۱R = ${usd_r:,.2f})</i>"
+    sign_icon = "▲" if total > 0.004 else ("▼" if total < -0.004 else "◆")
+    head.append(f"{sign_icon} <b>{fmt_r(total)}</b>  ·  <b>{_usd(total * usd_r)}</b>  ·  "
+                f"<b>{_pct_cap(total, rp)}</b> سرمایه")
+    head.append(f"<i>{len(sigs)} سیگنال  ·  ● {len(c['open'])} باز  ·  ◷ {len(c['pend'])} پندینگ  ·  ▣ {n} بسته</i>")
+    out = ["\n".join(head), ""]
+
+    # ---- 1. overall result ----
+    if n:
+        gw, gl = sum(c["wins"]), -sum(c["losses"])
+        pf = "∞" if gl == 0 and gw > 0 else (f"{gw / gl:.2f}" if gl else "—")
+        wr = len(c["wins"]) / n * 100
+        be = n - len(c["wins"]) - len(c["losses"])
+        aw = fmt_r(gw / len(c["wins"])) if c["wins"] else "—"
+        al = fmt_r(-gl / len(c["losses"])) if c["losses"] else "—"
+        eqs = _spark(c["eq"][-24:])
+        streak = (f"{c['cur']} برد پشت‌سرهم" if c["cur"] > 0 else
+                  f"{-c['cur']} باخت پشت‌سرهم" if c["cur"] < 0 else "—")
+        res = [
+            "<b>◈ نتیجه‌ی کلی</b>",
+            f"∑ مجموع  <b>{fmt_r(total)}</b>  ·  <b>{_usd(total * usd_r)}</b>",
+            f"◎ Win Rate  <b>{wr:.0f}%</b>   ({len(c['wins'])} برد · {len(c['losses'])} باخت · {be} سربه‌سر)",
+            f"◐ Profit Factor  <b>{pf}</b>   ·   Expectancy  <b>{fmt_r(total / n)}</b> هر ترید",
+            f"▲ میانگین برد  <b>{aw}</b>   ·   ▼ میانگین باخت  <b>{al}</b>",
+            f"▲ بهترین  <b>{fmt_r(max(rs))}</b>   ·   ▼ بدترین  <b>{fmt_r(min(rs))}</b>",
+            f"▽ Max Drawdown  <b>{fmt_r(-c['mdd'])}</b>  ({_usd(-c['mdd'] * usd_r)})",
+            f"≋ بیشترین برد پیاپی <b>{c['best_streak']}</b>  ·  باخت پیاپی <b>{c['worst_streak']}</b>",
+            f"● الان: {streak}",
+        ]
+        if eqs:
+            res.append(f"<code>{eqs}</code>  ← منحنی سرمایه (R)")
+        out += [_bq(res), ""]
+    else:
+        out += [_bq(["<b>◈ نتیجه‌ی کلی</b>", "هنوز معامله‌ای بسته نشده است.",
+                     "با بسته‌شدن اولین معامله، آمار کامل اینجا می‌آید."]), ""]
+
+    # ---- 2. risk ----
+    entered = [t for t in c["reps"] if t["status"] in ("open", "closed")]
+    rr_avg = (sum(float(t.get("rr") or 0) for t in c["reps"]) / len(c["reps"])) if c["reps"] else 0
+    open_risk = len(c["open"]) * usd_r
+    risk_lines = [
+        "<b>◐ مدیریت ریسک</b>",
+        f"▣ سرمایه  <b>${bal:,.2f}</b>",
+        f"◎ ریسک هر ترید  <b>{pct(rp)}٪</b>  =  <b>${usd_r:,.2f}</b>  (۱R)",
+        f"● ریسک باز فعلی  <b>${open_risk:,.2f}</b>  ({len(c['open'])} پوزیشن · {pct(round(len(c['open']) * rp, 2))}٪)",
+        f"◷ میانگین RR سیگنال‌ها  <b>{fmt_rr(rr_avg) if rr_avg else '—'}</b>",
+    ]
+    if rs:
+        risk_lines.append(f"▼ بدترین ترید  <b>{_usd(min(rs) * usd_r)}</b>  ·  ▲ بهترین  <b>{_usd(max(rs) * usd_r)}</b>")
+    out += [_bq(risk_lines), ""]
+
+    # ---- 3. TP / rewards / outcomes ----
+    m = {"tp": 0, "sl": 0, "be": 0, "manual": 0, "sl_profit": 0}
+    for t in c["closed"]:
+        o, r = t.get("outcome"), float(t["result_r"])
+        if o == "tp":
+            m["tp"] += 1
+        elif o == "be":
+            m["be"] += 1
+        elif o == "manual":
+            m["manual"] += 1
+        elif r > 0.005:
+            m["sl_profit"] += 1
+        else:
+            m["sl"] += 1
+    canc = {}
+    for t in c["cancelled"]:
+        canc[t.get("outcome")] = canc.get(t.get("outcome"), 0) + 1
+    canc_total = len(c["cancelled"])
+    steps = {}
+    for t in entered:
+        for stp in set(round(float(x), 2) for x in t.get("rewards_hit", [])):
+            steps[stp] = steps.get(stp, 0) + 1
+    tp_lines = [
+        "<b>◎ TP و ریوارد</b>",
+        f"▣ ورود خورده  <b>{len(entered)}</b> از {len(sigs)} سیگنال"
+        f"  ({round(len(entered) / len(sigs) * 100)}٪)   ·   کنسل‌شده <b>{canc_total}</b>",
+        f"✓ TP کامل <b>{m['tp']}</b>  ·  ◐ استاپ در سود <b>{m['sl_profit']}</b>  ·  ○ ریسک‌فری <b>{m['be']}</b>",
+        f"✕ SL <b>{m['sl']}</b>  ·  ✎ بستن دستی <b>{m['manual']}</b>",
+    ]
+    if steps:
+        tp_lines.append("◈ رسیدن به ریوارد:  " + "  ·  ".join(
+            f"{fmt_step(k)} ← <b>{v}</b>" for k, v in sorted(steps.items())[:8]))
+    elif entered:
+        tp_lines.append("◈ هنوز هیچ معامله‌ای به ریوارد نرسیده است.")
+    mx = [float(t["max_r"]) for t in entered if t.get("max_r") is not None and t["max_r"] != float("-inf")]
+    if mx:
+        tp_lines.append(f"↗ میانگین بیشترین سود لحظه‌ای  <b>{fmt_r(sum(mx) / len(mx))}</b>  ·  بیشترین  <b>{fmt_r(max(mx))}</b>")
+    if canc_total:
+        names = {"st1_cancel": "پایان بازه/رسیدن به TP", "level_cancel": "رسیدن به سطح کنسل",
+                 "opp_cancel": "خلاف جهت", "tp_cancel": "رسیدن به TP"}
+        tp_lines.append("✕ دلیل کنسل:  " + " · ".join(f"{names.get(k, k or '—')} <b>{v}</b>" for k, v in canc.items()))
+    out += [_bq(tp_lines), ""]
+
+    # ---- 4. open positions ----
+    if c["open"]:
+        ol = [f"<b>● پوزیشن‌های باز ({len(c['open'])})</b>"]
+        for t in c["open"]:
+            d = 1 if t["side"] == "LONG" else -1
+            risk_d = trading.risk_of(t)
+            cur_p = t.get("last_price")
+            live = d * (cur_p - t["entry"]) / risk_d if cur_p else 0.0
+            qty = usd_r / risk_d
+            lev = qty * t["entry"] / bal if bal else 0
+            hit = " ".join(fmt_step(x) for x in sorted(t.get("rewards_hit", []))) or "—"
+            ol.append(f"\n<code>{esc(_pair_label(t['pair']))}</code>  {'▲ LONG' if d == 1 else '▼ SHORT'}"
+                      f"  ·  <b>{fmt_r(live)}</b>  ({_usd(live * usd_r)})")
+            ol.append(f"Entry {fmt_price(t['entry'])} · SL {fmt_price(t['sl'])} · TP {fmt_price(t['tp'])}  ({fmt_rr(t['rr'])})")
+            ol.append(f"ریسک ${usd_r:,.2f} · حجم ${qty * t['entry']:,.0f} · اهرم ≈{lev:.1f}x · ریوارد: {hit}"
+                      + (" · ریسک‌فری ✓" if t.get("be_active") else ""))
+        out += [_bq(ol), ""]
+
+    # ---- 5. per pair ----
+    per = {}
+    for t in c["closed"]:
+        per.setdefault(t["pair"], []).append(float(t["result_r"]))
+    if per:
+        pl = ["<b>◎ به تفکیک ارز</b>"]
+        for pair, v in sorted(per.items(), key=lambda kv: -sum(kv[1])):
+            w = sum(1 for x in v if x > 0.005)
+            l = sum(1 for x in v if x < -0.005)
+            pl.append(f"<code>{esc(_pair_label(pair))}</code>  {len(v)} ترید · {w}✓ {l}✕ · "
+                      f"<b>{fmt_r(sum(v))}</b> · {_usd(sum(v) * usd_r)}")
+        out += [_bq(pl), ""]
+
+    # ---- 6. direction ----
+    if n:
+        dl = ["<b>⇅ جهت معامله</b>"]
+        for side, lab in (("LONG", "▲ Long"), ("SHORT", "▼ Short")):
+            v = [float(t["result_r"]) for t in c["closed"] if t["side"] == side]
+            if v:
+                w = sum(1 for x in v if x > 0.005)
+                dl.append(f"{lab}  {len(v)} ترید · Win Rate {round(w / len(v) * 100)}٪ · <b>{fmt_r(sum(v))}</b> · {_usd(sum(v) * usd_r)}")
+        out += [_bq(dl), ""]
+
+    # ---- 7. latest closed ----
+    if n:
+        ll = [f"<b>▣ آخرین معاملات</b>"]
+        for t in reversed(c["closed"][-8:]):
+            r = float(t["result_r"])
+            ic = "✓" if r > 0.005 else ("✕" if r < -0.005 else "○")
+            ll.append(f"{ic} <code>{esc(_pair_label(t['pair']))}</code> {t['side']}  <b>{fmt_r(r)}</b> · "
+                      f"{_usd(r * usd_r)} · "
+                      + ("SL در سود" if t.get("outcome") == "sl" and r > 0.005
+                         else _OUT_LABEL.get(t.get("outcome"), t.get("outcome") or "—")))
+        out += [_bq(ll), ""]
+
+    # ---- 8. channels ----
+    chl = []
+    for ch in channels():
+        ts = [t for g in sigs for t in g["all"] if t["channel"] == ch["key"]]
+        if ts:
+            cl = [float(t["result_r"]) for t in ts if t["status"] == "closed" and t.get("result_r") is not None]
+            chl.append(f"▣ {esc(ch['title'])}:  {len(ts)} سیگنال · {len(cl)} بسته · <b>{fmt_r(sum(cl))}</b>")
+    if chl:
+        out += [_bq(["<b>▣ کانال‌ها</b>"] + chl),
+                "<i>سیگنالی که به چند کانال رفته در آمار بالا فقط یک بار شمرده می‌شود.</i>"]
+    text = "\n".join(out).rstrip()
+    # Telegram limit 4096: drop the least important sections if needed
+    while len(text) > 4000 and "▣ آخرین معاملات" in text:
+        i = text.index("<blockquote expandable>\n".replace("\n", "") + "<b>▣ آخرین معاملات")
+        j = text.index("</blockquote>", i) + len("</blockquote>")
+        text = text[:i] + text[j:]
+    return text
+
+
+def _st1_report_kb():
+    return M([[B("↻ بروزرسانی", "st1:stats"), B("◐ ریسک", "st1:risk")],
+              [B("‹ اتوتریدینگ", "st1:home")]])
+
+
+def _st1_risk_text(note: str = "") -> str:
+    s = settings()
+    bal, rp = float(s.get("st1_balance") or 1000), float(s.get("st1_risk_pct") or 1)
+    text = ("◐ <b>مدیریت ریسک اتوتریدینگ</b>\n\n"
+            "<blockquote>"
+            f"▣ سرمایه   <b>${bal:,.2f}</b>\n"
+            f"◎ ریسک هر ترید   <b>{pct(rp)}٪</b>\n"
+            f"∑ ۱R = <b>${bal * rp / 100:,.2f}</b>"
+            "</blockquote>\n\n"
+            "<i>از روی این دو عدد، سود و زیان هر ترید به دلار و درصد سرمایه، حجم پوزیشن و اهرم "
+            "در آمار نشان داده می‌شود. روی معامله‌های قبلی هم اعمال می‌شود.</i>")
+    return text + (f"\n\n{note}" if note else "")
+
+
+def _st1_risk_kb():
+    rp = float(settings().get("st1_risk_pct") or 1)
+    presets = [0.25, 0.5, 1, 2, 3, 5]
+    btns = [B(("✓ " if abs(rp - v) < 1e-9 else "") + f"{pct(v)}٪", f"st1:rp:{pct(v)}") for v in presets]
+    return M([btns[:3], btns[3:],
+              [B("✎ ریسک دلخواه", "st1:rpc"), B("▣ تغییر سرمایه", "st1:bal")],
+              [B("◈ آمار", "st1:stats"), B("‹ اتوتریدینگ", "st1:home")]])
+
+
+def _st1_channels() -> list:
+    """Selected auto-trading channels (multi-select). Migrates the old single `st1_channel` value
+    and drops channels that were deleted."""
+    s = settings()
+    keys = s.get("st1_channels")
+    if not keys and s.get("st1_channel"):
+        keys = [s["st1_channel"]]
+        s["st1_channels"] = list(keys)
+        s["st1_channel"] = ""  # migrated once; otherwise "deselect all" would bring it back
+        save()
+    return [c for c in (get_channel(k) for k in (keys or [])) if c]
+
+
+def _st1_pair_done(s: dict, pair: str, today: str, chs: list) -> bool:
+    """True when this pair already got its trade today in EVERY selected channel."""
+    done = s.get("st1_done", {})
+    return bool(chs) and all(done.get(f"{pair}|{c['key']}") == today for c in chs)
+
+
+# ----- live status of the strategy (filled by st1_job every 15 s, read by the status screen) -----
+
+ST1_JOB_EVERY = 15                 # seconds between two signal checks (price + candles + cached heatmap)
+ST1_LIQ_MIN, ST1_LIQ_MAX = 30, 3600
+ST1_LIQ_PRESETS = (30, 60, 120, 300, 600, 900, 1800)
+ST1_LIQ_OFF_WINDOW = 900           # outside the trade window the heatmap is read at most this often
+_ST1_LIVE: dict = {}               # pair -> {"ts", "price", "inside", "ev" (slim), "liq_err"}
+
+
+def _st1_liq_every() -> int:
+    """Seconds between two heatmap reads (setting «آپدیت نقدینگی»)."""
+    try:
+        v = int(float(settings().get("st1_liq_every") or 300))
+    except (TypeError, ValueError):
+        v = 300
+    return max(ST1_LIQ_MIN, min(ST1_LIQ_MAX, v))
+
+
+def _dur(sec) -> str:
+    """90 -> '1 دقیقه و 30 ثانیه'."""
+    if sec is None:
+        return "—"
+    sec = int(max(0, sec))
+    if sec < 60:
+        return f"{sec} ثانیه"
+    m, r = divmod(sec, 60)
+    if m < 60:
+        return f"{m} دقیقه" + (f" و {r} ثانیه" if r and m < 5 else "")
+    h, m = divmod(m, 60)
+    return f"{h} ساعت" + (f" و {m} دقیقه" if m else "")
+
+
+def _hms(iso: str) -> str:
+    """ISO time -> HH:MM:SS in Iran time."""
+    try:
+        return datetime.fromisoformat(iso).astimezone(strategy.TZ).strftime("%H:%M:%S")
+    except Exception:
+        return "—"
+
+
+def _st1_slim(ev: dict) -> dict:
+    keys = ("state", "side", "scenario", "entry", "sl", "tp", "rr", "trigger", "low", "high", "touched",
+            "tp_src", "min_rows", "below", "above", "price")
+    return {k: ev[k] for k in keys if k in ev}
+
+
+def _st1_today_trade(pair: str, today: str):
+    """The strategy's trade of `pair` created today (Iran date): open > pending > closed > cancelled."""
+    rank = {"open": 0, "pending": 1, "waiting": 1, "closed": 2, "cancelled": 3}
+    best = None
+    for t in auto_trades():
+        if t.get("auto") != "st1" or t.get("pair") != pair:
+            continue
+        try:
+            day = datetime.fromisoformat(t["created_at"]).astimezone(strategy.TZ).date().isoformat()
+        except Exception:
+            continue
+        if day == today and (best is None or rank.get(t["status"], 9) < rank.get(best["status"], 9)):
+            best = t
+    return best
+
+
+def _range_bar(pos: float, n: int = 11) -> str:
+    """Where price sits inside the 0-100% range: ▱▱▱◆▱▱▱▱▱▱▱"""
+    k = max(0, min(n - 1, round(max(0.0, min(1.0, pos)) * (n - 1))))
+    return "".join("◆" if i == k else "▱" for i in range(n))
+
+
+_ST1_NO = ("not_tradable", "no_gap", "range_done", "no_liq")
+
+
+def _st1_no_reason(live: dict) -> str:
+    ev = (live or {}).get("ev") or {}
+    st = ev.get("state")
+    if not live:
+        return "… هنوز داده‌ای نیامده"
+    if st == "not_tradable":
+        return (f"هر دو سمت تکی  ({ev['above']['n']} بالا / {ev['below']['n']} پایین · حداقل {ev['min_rows']} ردیف)")
+    if st == "no_gap":
+        return "فضای خالی بین دو دسته داخل های/لوی دیروز نیست"
+    if st == "range_done":
+        return "های/لوی دیروز لمس شد · کار امروز تمام است"
+    err = str(live.get("liq_err") or "").strip()
+    return "هیت‌مپ در دسترس نیست" + (f"  <i>({esc(err[:70])})</i>" if err else "")
+
+
+def _st1_trade_block(t: dict, price) -> str:
+    """Today's trade of one pair: order type, time the pending was set, price then and now."""
+    long_ = t["side"] == "LONG"
+    arrow = "▲" if long_ else "▼"
+    entry, tp, sl = float(t["entry"]), float(t["tp"]), float(t["sl"])
+    head = f"{arrow} <b>{esc(t['symbol'])}</b>  {t['side']}"
+    kind = f"{'Buy' if long_ else 'Sell'} {str(t.get('order') or 'limit').capitalize()}"
+    lv = f"Entry <b>{fmt_price(entry)}</b>  ·  SL <b>{fmt_price(sl)}</b>  ·  TP <b>{fmt_price(tp)}</b>"
+    now_ln = f"قیمت الان <b>{fmt_price(price)}</b>" if price else ""
+    st = t["status"]
+    if st in ("pending", "waiting"):
+        lines = [f"◷ <b>پندینگ {kind}</b> @ {fmt_price(entry)}",
+                 f"⏱ ثبت <b>{_hms(t['created_at'])}</b>  ·  قیمت هنگام ثبت <b>{fmt_price(t.get('signal_price') or t.get('price'))}</b>"]
+        if price:
+            lines.append(now_ln + f"  <i>({_pdist(price, entry)} تا ورود)</i>")
+        lines.append(lv)
+    elif st == "open":
+        r = None
+        try:
+            r = (1 if long_ else -1) * (price - entry) / trading.risk_of(t) if price else None
+        except Exception:
+            pass
+        lines = [f"● <b>باز</b>  ·  ورود <b>{_hms(t.get('opened_at') or t['created_at'])}</b>"
+                 + (f"  ·  <b>{fmt_r(r)}</b>" if r is not None else ""),
+                 (now_ln + "  ·  " if now_ln else "") + f"ثبت پندینگ {_hms(t['created_at'])}", lv]
+    elif st == "closed":
+        out = _OUT_LABEL.get(t.get("outcome"), t.get("outcome") or "—")
+        rr_ = t.get("result_r")
+        lines = [f"✓ <b>بسته شد · {out}</b>" + (f"  ·  <b>{fmt_r(rr_)}</b>" if rr_ is not None else ""),
+                 f"ثبت {_hms(t['created_at'])}  ·  ورود {_hms(t.get('opened_at') or t['created_at'])}", lv]
+    else:
+        lines = ["✕ <b>پندینگ کنسل شد</b>  <i>(پایان بازه یا رسیدن به TP)</i>",
+                 f"ثبت {_hms(t['created_at'])}", lv]
+    return head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def _st1_ok_block(pair: str, live: dict, inside: bool, s: dict, compact: bool = False) -> str:
+    ev, price = live["ev"], live["price"]
+    st = ev.get("state")
+    sym = esc(pair)
+    scen = {"both": "هر دو سمت دسته‌ای", "one": "یک سمت دسته‌ای"}.get(ev.get("scenario"), "")
+    if not ev.get("side"):
+        head = f"– <b>{sym}</b>  ·  {scen}" if scen else f"– <b>{sym}</b>"
+        return head + "\n<blockquote>قیمت روی ۵۰٪ · جهت نامشخص</blockquote>"
+    long_ = ev["side"] == "LONG"
+    head = f"{'▲' if long_ else '▼'} <b>{sym}</b>  {ev['side']}  ·  {scen}"
+    lines = []
+    span = (ev["high"] - ev["low"]) or 1
+    lines.append(f"قیمت <b>{fmt_price(price)}</b>  <code>{_range_bar((price - ev['low']) / span)}</code> "
+                 f"{round((price - ev['low']) / span * 100)}٪")
+    trig_pct = 80 if long_ else 20
+    if st == "waiting_touch":
+        lines.append(f"◌ منتظر لمس <b>{trig_pct}٪</b> ← <b>{fmt_price(ev['trigger'])}</b>  "
+                     f"<i>({_pdist(price, ev['trigger'])})</i>")
+    elif st == "signal":
+        lines.append("● <b>شرایط برقرار است</b> · " + ("پندینگ همین چند ثانیه ثبت می‌شود" if inside
+                                                         else f"ثبت فقط داخل بازه ({s['st1_start']}–{s['st1_end']})"))
+    elif st == "missed":
+        lines.append(f"✕ {trig_pct}٪ لمس شد ولی قیمت از ورود گذشته · امروز از دست رفت")
+    elif st == "late":
+        lines.append("✕ قیمت به TP رسیده · ترید بی‌معنی است")
+    if not compact:
+        lines.append(f"Entry <b>{fmt_price(ev['entry'])}</b>  ·  SL <b>{fmt_price(ev['sl'])}</b>  ·  "
+                     f"TP <b>{fmt_price(ev['tp'])}</b>  ·  R/R {ev['rr']:g}")
+    return head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def _st1_text(note: str = "", compact: bool = False) -> str:
+    s = settings()
+    chs = _st1_channels()
+    nowd = datetime.now(strategy.TZ)
+    today = nowd.date().isoformat()
+    pairs = s.get("st1_pairs") or []
+    on = bool(s.get("st1_on"))
+    inside = _st1_inside()
+    every = _st1_liq_every()
+
+    # sort every pair into one group
+    g_trade, g_ok, g_no, g_wait = [], [], [], []
+    for x in pairs:
+        live, t = _ST1_LIVE.get(x), _st1_today_trade(x, today)
+        if t:
+            g_trade.append((x, live, t))
+        elif not live:
+            g_wait.append(x)
+        elif live["ev"].get("state") in _ST1_NO:
+            g_no.append((x, live))
+        else:
+            g_ok.append((x, live))
+
+    summary = []
+    if g_trade:
+        summary.append(f"✓ {len(g_trade)} ترید")
+    summary.append(f"● {len(g_ok)} قابل ترید")
+    summary.append(f"✕ {len(g_no)} غیرقابل ترید")
+    if g_wait:
+        summary.append(f"… {len(g_wait)} در انتظار داده")
+
+    freshest = max([v["ts"] for v in _ST1_LIVE.values() if v and v.get("ts")] or [0])
+    upd = (f"داده‌ی زنده {_dur(time.time() - freshest)} پیش" if freshest and on
+           else ("خاموش است · داده‌ی زنده نمی‌آید" if not on else "منتظر اولین بررسی…"))
+    out_note = f" (خارج از بازه ≥ {_dur(max(every, ST1_LIQ_OFF_WINDOW))})" if not inside else ""
+    text = (
+        f"◈ <b>استراتژی نقدینگی</b>\n"
+        f"{'● <b>فعال</b>' if on else '○ <b>خاموش</b>'}  ·  "
+        f"{'<b>داخل بازه</b>' if inside else 'خارج از بازه'}  ·  🕒 {nowd.strftime('%H:%M:%S')}\n"
+        "━━━━━━━━━━━━━━\n"
+        "<blockquote>"
+        f"▣  {'کانال‌ها' if len(chs) > 1 else 'کانال'}   <b>{esc(' · '.join(c['title'] for c in chs)) if chs else 'انتخاب نشده'}</b>\n"
+        f"◷  بازه   <b>{s['st1_start']} – {s['st1_end']}</b>  (تهران)\n"
+        f"⟳  نقدینگی   هر <b>{_dur(every)}</b>{out_note}\n"
+        f"◐  ریسک   <b>{pct(s.get('st1_risk_pct') or 1)}٪</b>  ·  ${float(s.get('st1_balance') or 1000):,.0f}"
+        "</blockquote>\n\n"
+        f"<b>امروز</b>  ·  {'  ·  '.join(summary)}\n"
+    )
+    if not pairs:
+        text += "\nهیچ ارزی انتخاب نشده.\n"
+    if g_trade:
+        text += "\n<b>✓ ترید امروز</b>\n" + "\n".join(
+            _st1_trade_block(t, (live or {}).get("price")) for _, live, t in g_trade) + "\n"
+    if g_ok:
+        text += "\n<b>● قابل ترید</b>\n"
+        for x, live in g_ok:
+            blk = _st1_ok_block(x, live, inside, s, compact)
+            la = strategy.liq_status(x)
+            text += blk[:-len("</blockquote>")] + (
+                f"\n<i>نقدینگی {_dur(la['age'])} پیش</i>" + ("  ⚠️" if la["err"] else "")) + "</blockquote>\n"
+    if g_no:
+        text += "\n<b>✕ غیرقابل ترید</b>\n"
+        text += "\n".join(f"<code>{esc(x)}</code>  ·  {_st1_no_reason(live)}" for x, live in g_no) + "\n"
+    if g_wait:
+        text += "\n<b>… در انتظار داده</b>\n" + "\n".join(
+            f"<code>{esc(x)}</code>  ·  " + (esc(strategy.liq_status(x)["err"]) or "نقدینگی و قیمت در راه است")
+            for x in g_wait) + "\n"
+    text += f"\n<i>{upd}</i>\n"
+    if not compact:
+        text += (
+            f"\n{_st1_stats()}"
+            "<b>قانون</b>\n"
+            "<blockquote expandable>"
+            f"· دسته = حداقل <b>{_st1_min_rows()}</b> ردیف نقدینگی چسبیده به هم (نه حجم)\n"
+            "· دو سمت دسته‌ای یا یک سمت دسته‌ای و یک سمت تکی ← قابل ترید\n"
+            "· هر دو سمت تکی ← قابل ترید نیست\n"
+            "· بازه = فضای خالی بین نزدیک‌ترین نقدینگی بالا و پایین قیمت\n"
+            "· پایین ۰٪ · بالا ۱۰۰٪ · لول‌ها ۲۰ / ۳۳ / ۵۰ / ۶۶ / ۸۰\n"
+            "· بالای ۵۰٪ ← لمس ۸۰٪ ← Buy Limit روی ۶۶٪ · SL روی ۳۳٪\n"
+            "· زیر ۵۰٪ ← لمس ۲۰٪ ← Sell Limit روی ۳۳٪ · SL روی ۶۶٪\n"
+            "· TP: انتهای دسته‌ی نقدینگی روبه‌رو؛ اگر از های/لوی\n"
+            "  کندل روز قبل دورتر بود، همان های/لوی\n"
+            "· هر ارز یک ترید در روز"
+            "</blockquote>"
+        )
+    text = text.rstrip() + (f"\n\n{note}" if note else "")
+    if len(text) > 3900 and not compact:   # Telegram limit is 4096: retry with the short layout
+        return _st1_text(note, compact=True)
+    return text[:4000]
+
+
+def _st1_kb():
+    s = settings()
+    on = s.get("st1_on")
+    return M([
+        [B("○ خاموش کردن" if on else "● روشن کردن", "st1:toggle")],
+        [B("▣ کانال ارسال", "st1:ch"), B("◎ ارزها", "st1:pairs")],
+        [B("◷ بازه‌ی ترید", "st1:win"), B(f"▦ حداقل نقدینگی ({_st1_min_rows()})", "st1:minrows")],
+        [B(f"⟳ آپدیت نقدینگی ({_dur(_st1_liq_every())})", "st1:liq"), B("⟲ بروزرسانی صفحه", "st1:home")],
+        [B("● پوزیشن‌های باز", "st1:pos"), B("◈ تست همین الان", "st1:test")],
+        [B("▤ آمار کامل", "st1:stats"), B("↺ ریست امروز", "st1:reset")],
+        [B("‹ بازگشت", "menu:home")],
+    ])
+
+
+def _st1_liq_text(note: str = "") -> str:
+    every = _st1_liq_every()
+    return ("⟳ <b>آپدیت نقدینگی</b>\n\n"
+            f"الان: هر <b>{_dur(every)}</b>  ({every} ثانیه)\n\n"
+            "هیت‌مپ CoinGlass هر چند ثانیه یک‌بار دوباره خوانده شود. خواندن هر ارز یک صفحه‌ی CoinGlass را باز می‌کند "
+            "(چند ثانیه تا یک دقیقه)، پس عدد کوچک برای چند ارز فشار می‌آورد.\n"
+            f"بین {ST1_LIQ_MIN} ثانیه تا {ST1_LIQ_MAX // 60} دقیقه. خارج از بازه‌ی ترید خودکار کندتر "
+            f"(حداقل هر {_dur(ST1_LIQ_OFF_WINDOW)}) خوانده می‌شود.\n"
+            "<i>بررسی سیگنال جدا و هر ۱۵ ثانیه است و فقط با قیمت زنده و آخرین هیت‌مپ کار می‌کند، "
+            "پس کند بودن CoinGlass سیگنال را عقب نمی‌اندازد.</i>"
+            + (f"\n\n{note}" if note else ""))
+
+
+def _st1_liq_kb():
+    cur = _st1_liq_every()
+    btns = [B(("✓ " if v == cur else "") + _dur(v), f"st1:liqset:{v}") for v in ST1_LIQ_PRESETS]
+    kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    kb.append([B("✎ عدد دلخواه (ثانیه)", "st1:liqc")])
+    kb.append([B("‹ اتوتریدینگ", "st1:home")])
+    return M(kb)
+
+
+async def view_st1(update, note: str = ""):
+    await show(update, _st1_text(note), _st1_kb())
+
+
+# ----- auto-trading: live open positions page -----
+
+def _pos_bar(frac: float, n: int = 12) -> str:
+    frac = max(0.0, min(1.0, frac))
+    k = int(round(frac * n))
+    return "▰" * k + "▱" * (n - k)
+
+
+def _pos_ago(iso: str) -> str:
+    try:
+        d = datetime.now(timezone.utc) - datetime.fromisoformat(iso)
+    except Exception:
+        return "—"
+    m = max(0, int(d.total_seconds() // 60))
+    if m < 60:
+        return f"{m} دقیقه"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h} ساعت" + (f" و {m} دقیقه" if m else "")
+    dd, h = divmod(h, 24)
+    return f"{dd} روز" + (f" و {h} ساعت" if h else "")
+
+
+def _pdist(a: float, b: float) -> str:
+    """Signed distance from price a to level b, in percent of a."""
+    if not a:
+        return ""
+    v = (b - a) / a * 100
+    return f"{'+' if v >= 0 else '−'}{abs(v):.2f}٪"
+
+
+def _st1_pos_card(t: dict, cur, usd_r: float, rp: float) -> str:
+    long_ = t["side"] == "LONG"
+    arrow = "▲" if long_ else "▼"
+    sym = esc(t["symbol"])
+    entry, tp, sl = float(t["entry"]), float(t["tp"]), float(t["sl"])
+    risk = trading.risk_of(t)
+    d = 1 if long_ else -1
+    # effective stop: once risk-free is active the stop is at least at Entry (same rule as the price monitor)
+    sr = trading.stop_r(t)
+    if t.get("be_active") and sr < 0:
+        sr = 0.0
+        sl = entry
+    if cur is None:
+        head = f"{arrow} <b>{sym}</b>  {t['side']}  ·  قیمت در دسترس نیست"
+        r = None
+    else:
+        r = d * (cur - entry) / risk
+        dot = "🟢" if r > 0.005 else ("🔴" if r < -0.005 else "⚪️")
+        head = (f"{dot} <b>{sym}</b>  {t['side']}  ·  <b>{fmt_r(r)}</b>  ·  "
+                f"<b>{_usd(r * usd_r)}</b>  ·  {_pct_cap(r, rp)}")
+    lines = [f"Entry  <b>{fmt_price(entry)}</b>"
+             + (f"   ·   Now  <b>{fmt_price(cur)}</b>" if cur is not None else "")]
+    lines.append(f"TP  <b>{fmt_price(tp)}</b>" + (f"  <i>({_pdist(cur, tp)})</i>" if cur else "")
+                 + f"     SL  <b>{fmt_price(sl)}</b>" + (f"  <i>({_pdist(cur, sl)})</i>" if cur else ""))
+    if cur is not None and abs(tp - sl) > 1e-12:
+        frac = (cur - sl) / (tp - sl)
+        lines.append(f"<code>SL {_pos_bar(frac)} TP</code>  {max(0, min(100, round(frac * 100)))}٪")
+    if abs(sr) < 0.005:
+        stop = "ریسک‌فری 🌱 (استاپ روی Entry)"
+    elif sr > 0:
+        stop = f"سود قفل‌شده 🔒 {fmt_r(sr)}"
+    else:
+        stop = f"استاپ اصلی  ·  ریسک {fmt_r(sr)}"
+    lines.append(f"🛡 {stop}")
+    meta = [f"⏱ {_pos_ago(t.get('opened_at') or t.get('created_at'))} پیش"]
+    if t.get("rewards_hit"):
+        meta.append("🎯 " + " ".join(fmt_step(x) for x in sorted(t["rewards_hit"])))
+    if t.get("rr"):
+        meta.append(f"R/R {fmt_rr(t['rr'])}")
+    lines.append("   ·   ".join(meta))
+    return head + "\n<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def _st1_pend_line(t: dict, cur) -> str:
+    sym = esc(t["symbol"])
+    arrow = "▲" if t["side"] == "LONG" else "▼"
+    far = f"  <i>({_pdist(cur, t['entry'])} تا ورود)</i>" if cur else ""
+    kind = f"{'Buy' if t['side'] == 'LONG' else 'Sell'} {str(t.get('order') or 'limit').capitalize()}"
+    return (f"◷ {arrow} <b>{sym}</b>  {kind}  ·  ورود <b>{fmt_price(t['entry'])}</b>{far}\n"
+            f"     TP {fmt_price(t['tp'])}  ·  SL {fmt_price(t['sl'])}\n"
+            f"     ⏱ ثبت <b>{_hms(t['created_at'])}</b>  ·  قیمت هنگام ثبت {fmt_price(t.get('signal_price') or t.get('price'))}")
+
+
+async def _st1_pos_data():
+    c = _st1_calc()
+    live = [g for g in c["sigs"] if g["rep"]["status"] in ("open", "pending")]
+    pairs = list({g["rep"]["pair"] for g in live})
+    res = await asyncio.gather(*(trading.get_price(x) for x in pairs), return_exceptions=True)
+    prices = {x: (v if isinstance(v, (int, float)) else None) for x, v in zip(pairs, res)}
+    return c, live, prices
+
+
+async def view_st1_pos(update, notice: str = ""):
+    c, live, prices = await _st1_pos_data()
+    opens = [g["rep"] for g in live if g["rep"]["status"] == "open"]
+    pends = [g["rep"] for g in live if g["rep"]["status"] == "pending"]
+    now = datetime.now(strategy.TZ).strftime("%H:%M:%S")
+    head = [f"● <b>پوزیشن‌های باز اتوتریدینگ</b>  ·  {len(opens)}", "━━━━━━━━━━━━━━"]
+    kb = []
+    if not opens and not pends:
+        body = ["", "الان پوزیشن بازی یا پندینگی نیست.",
+                f"<i>ریسک فعلی: {pct(c['rp'])}٪ از ${c['bal']:,.0f}  (۱R = ${c['usd_r']:,.2f})</i>"]
+    else:
+        body = []
+        if opens:
+            tot_r = 0.0
+            for t in opens:
+                cur = prices.get(t["pair"])
+                body += ["", _st1_pos_card(t, cur, c["usd_r"], c["rp"])]
+                if cur is not None:
+                    tot_r += (1 if t["side"] == "LONG" else -1) * (cur - t["entry"]) / trading.risk_of(t)
+                sym = t["symbol"]
+                kb.append([B(f"📸 عکس {sym}", f"st1:pic:{t['id']}"),
+                           B(f"📤 به کانال", f"st1:pch:{t['id']}")])
+            if len(opens) > 1:
+                body += ["", f"∑ <b>مجموع باز</b>  {fmt_r(tot_r)}  ·  <b>{_usd(tot_r * c['usd_r'])}</b>"]
+        if pends:
+            body += ["", "<b>پندینگ</b>"]
+            for t in pends:
+                body.append(_st1_pend_line(t, prices.get(t["pair"])))
+                kb.append([B(f"📸 عکس {t['symbol']} (پندینگ)", f"st1:pic:{t['id']}"),
+                           B("📤 به کانال", f"st1:pch:{t['id']}")])
+    body += ["", f"<i>🕒 {now}  ·  سود/زیان زنده بر اساس ریسک {pct(c['rp'])}٪ از ${c['bal']:,.0f}</i>"]
+    text = ("\n".join(head + body))
+    if notice:
+        text = notice + "\n\n" + text
+    kb.append([B("⟳ بروزرسانی", "st1:pos"), B("‹ اتوتریدینگ", "st1:home")])
+    await show(update, text, M(kb))
+
+
+async def _st1_pic(t: dict, cur):
+    """Fresh chart of an auto-trading position. Returns (png, caption)."""
+    s = settings()
+    if t["status"] == "open":
+        risk = trading.risk_of(t)
+        r = (1 if t["side"] == "LONG" else -1) * (cur - t["entry"]) / risk
+        badge = ((f"IN PROFIT {fmt_r(r)}", chart.UP) if r > 0.005 else
+                 ((f"IN LOSS {fmt_r(r)}", chart.DOWN) if r < -0.005 else ("AT ENTRY 0R", "#787B86")))
+        caption = (f"📸 <b>{esc(t['symbol'])}</b> {t['side']}  ·  <b>{fmt_r(r)}</b>  ·  Now {fmt_price(cur)}")
+        ev = "entry"
+    else:
+        badge = _badge(t, "pending")
+        caption = f"📸 <b>{esc(t['symbol'])}</b> {t['side']}  ·  Pending  ·  Now {fmt_price(cur)}"
+        ev = "cancel"
+    ahead = 0 if t["status"] == "open" else PENDING_AHEAD
+    png = await chart.snapshot(await trading._sess(), t, s.get("img_tf", "15m"), cur, BOT_NAME,
+                               _start_time(t, ev), badge, s.get("img_labels", False), ahead)
+    return png, caption
+
+
+def _st1_min_rows() -> int:
+    try:
+        return max(1, int(settings().get("st1_min_rows") or strategy.MIN_ROWS))
+    except (TypeError, ValueError):
+        return strategy.MIN_ROWS
+
+
+_ST1_STATE = {
+    "not_tradable": "✕ قابل ترید نیست · نقدینگی هر دو سمت تکی است",
+    "waiting_touch": "◌ منتظر لمس لول ۸۰٪ (لانگ) / ۲۰٪ (شورت)",
+    "missed": "✕ لول لمس شد ولی قیمت از ورود رد شده · ورود از دست رفت",
+    "signal": "● سیگنال آماده",
+    "late": "✕ قیمت از TP گذشته",
+    "flat": "– قیمت روی ۵۰٪ · جهت نامشخص",
+    "no_liq": "! هیت‌مپ نقدینگی در دسترس نیست",
+    "no_gap": "! فضای خالی بین دو دسته داخل های/لوی دیروز پیدا نشد",
+    "range_done": "✓ های/لوی کندل روز قبل لمس شده · کار امروز تمام است",
+}
+
+
+_ST1_BADGE = {"waiting_touch": ("WAITING TOUCH", "#6C7A99"), "missed": ("MISSED ENTRY", "#F7A600"),
+              "signal": ("SIGNAL", "#2EBD85"), "late": ("LATE", "#6C7A99")}
+
+
+def _tp_note(ev: dict) -> str:
+    """Where the TP of a strategy setup comes from (one short Persian phrase)."""
+    if ev.get("tp_src") == "day":
+        return ("های" if ev.get("side") == "LONG" else "لوی") + " کندل روز قبل"
+    info = ev.get("liq") or {}
+    amt, kind = "", "دسته‌ی نقدینگی"
+    if info.get("tp_cluster") is not None:
+        c = info["clusters"][info["tp_cluster"]]
+        amt = f" · ${liquidation.fmt_amt(c[2])}"
+        if len(c) > 4 and c[4] < (ev.get("min_rows") or 1):
+            kind = "نقدینگی تکی"
+    return ("ابتدای" if ev.get("tp_src") == "edge" else "انتهای") + " " + kind + amt
+
+
+def _st1_warn(ev: dict) -> str:
+    """Text for the top of a test chart when the setup is not tradable (English: the chart font)."""
+    if ev.get("state") != "not_tradable":
+        return ""
+    return (f"NOT TRADABLE · single liquidity on both sides "
+            f"(above {ev['above']['n']} / below {ev['below']['n']} rows, min {ev['min_rows']})")
+
+
+def _st1_scenario(ev: dict) -> str:
+    sc = ev.get("scenario")
+    if not sc:
+        return ""
+    ab, be, mr = ev["above"], ev["below"], ev["min_rows"]
+    k = lambda x: f"دسته‌ای ({x['n']})" if x["kind"] == "cluster" else f"تکی ({x['n']})"
+    title = {"both": "هر دو سمت دسته‌ای", "one": "یک سمت دسته‌ای · یک سمت تکی",
+             "none": "هر دو سمت تکی"}[sc]
+    nr = ev.get("near") or {}
+    dbg = (f"\n<i>گروه‌ها از نزدیک‌ترین به قیمت ← بالا: {' · '.join(map(str, nr.get('above', [])))}"
+           f"  |  پایین: {' · '.join(map(str, nr.get('below', [])))}"
+           f"  |  کل ردیف‌ها {nr.get('rows', '?')} · فاصله‌ی مجاز {nr.get('gap', '?'):g}</i>") if nr else ""
+    return f"▦ {title}  ·  بالا {k(ab)}  ·  پایین {k(be)}  ·  حداقل {mr}{dbg}\n"
+
+
+def _st1_trade_view(pair: str, ev: dict, r: dict) -> dict:
+    """The trade-like dict chart.render() needs for a strategy setup (range, liquidity, window)."""
+    return {"pair": pair, "symbol": trading.normalize_pair(pair)[1], "side": ev["side"],
+            "entry": ev["entry"], "tp": ev["tp"], "sl": ev["sl"], "rr": ev["rr"], "no": 0,
+            "fib": {"low": ev["low"], "high": ev["high"], "fr": list(strategy.FIB)},
+            "day": ev.get("day"), "tp_src": ev.get("tp_src", "liq"), "liq": ev.get("liq"),
+            "warn": _st1_warn(ev),
+            "win": [r["start"].astimezone(timezone.utc).isoformat(), r["end"].astimezone(timezone.utc).isoformat()]}
+
+
+ST1_MAX_PAIRS = 8
+
+
+def _st1_pairs_kb():
+    """Toggle grid: supported coins first, then any extra typed pair that is already selected."""
+    sel = settings().get("st1_pairs") or []
+    base = [liquidation.PAIRS[c] for c in liquidation.COINS]
+    items = base + [p for p in sel if p not in base]
+    btns = [B(("✓ " if p in sel else "") + (trading.normalize_pair(p)[1] or p), f"st1:tg:{p}") for p in items]
+    kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    kb.append([B("✎ نماد دیگر", "st1:padd")])
+    kb.append([B("‹ اتوتریدینگ", "st1:home")])
+    return M(kb)
+
+
+def _st1_pairs_text(note: str = "") -> str:
+    sel = settings().get("st1_pairs") or []
+    text = ("◎ <b>ارزهای اتوتریدینگ</b>\n\n"
+            "روی نماد بزن تا انتخاب یا برداشته شود (حداکثر ۸ تا).\n"
+            "برای نماد دیگر «✎ نماد دیگر» را بزن.\n\n"
+            f"انتخاب‌شده ({len(sel)}/{ST1_MAX_PAIRS})  ·  <b>{esc(' · '.join(sel)) or '—'}</b>")
+    return text + (f"\n\n{note}" if note else "")
+
+
+async def _st1_test(only: str = None, progress: dict = None) -> list:
+    """Dry run for the selected pair (or every pair): [(png | None, caption)]. Nothing is posted to any channel."""
+    s = settings()
+    now = datetime.now(strategy.TZ)
+    out = []
+    pairs = [only] if only else (s.get("st1_pairs") or [])
+    for pair in pairs:
+        t_pair = time.perf_counter()
+        if progress is not None:
+            progress.update(pair=pair, pct=0, phase="قیمت")
+        price = await trading.get_price(pair)
+        if price is None:
+            out.append((None, f"<b>{esc(pair)}</b>\n✕ قیمت پیدا نشد"))
+            continue
+        r = await strategy.check(await trading._sess(), pair, now, s["st1_start"], s["st1_end"], price,
+                                 fresh=True, min_rows=_st1_min_rows(),
+                                 on_step=(lambda p, _g=progress: _g.update(pct=p, phase="نقدینگی")) if progress is not None else None)
+        ev = r["ev"]
+        t_chart = time.perf_counter()
+        if progress is not None:
+            progress.update(pct=95, phase="رسم چارت")
+        head = f"◈ <b>{esc(pair)}</b>  ·  {fmt_price(price)}\n━━━━━━━━━━━━━━\n"
+        png = None
+        if ev.get("side"):
+            long_ = ev["side"] == "LONG"
+            text = (head + f"{'▲' if long_ else '▼'} <b>{ev['side']}</b>   {_ST1_STATE.get(ev['state'], ev['state'])}\n"
+                    + _st1_scenario(ev) + "\n"
+                    "<blockquote>"
+                    f"Entry   <b>{fmt_price(ev['entry'])}</b>\n"
+                    f"SL        <b>{fmt_price(ev['sl'])}</b>\n"
+                    f"TP        <b>{fmt_price(ev['tp'])}</b>\n"
+                    f"R/R      <b>{ev['rr']:g}</b>"
+                    "</blockquote>\n"
+                    f"▸ TP  {_tp_note(ev)}")
+            try:
+                png = await chart.snapshot(await trading._sess(), _st1_trade_view(pair, ev, r), "15m",
+                                           price, BOT_NAME, None,
+                                           ("TEST · " + _ST1_BADGE.get(ev["state"], ("", ""))[0],
+                                            _ST1_BADGE.get(ev["state"], ("", "#6C7A99"))[1]),
+                                           False, PENDING_AHEAD)
+            except Exception:
+                log.exception("st1 test chart failed for %s", pair)
+        else:
+            text = head + _ST1_STATE.get(ev["state"], ev["state"])
+            if ev["state"] == "no_liq" and r.get("liq_err"):
+                text += f"\n<blockquote>{esc(str(r['liq_err'])[:200])}</blockquote>"
+        if not r["inside"]:
+            text += "\n◷ خارج از بازه‌ی ترید"
+        tm = r.get("timing") or {}
+        text += ("\n\n⏱ <b>زمان</b>  ·  نقدینگی " + (f"{tm['liq']:.1f}s" if tm.get("liq", 0) >= 0.05 else "کش")
+                 + f"  ·  روزانه {tm.get('day', 0):.1f}s  ·  کندل {tm.get('candles', 0):.1f}s"
+                 f"  ·  چارت {time.perf_counter() - t_chart:.1f}s  ·  کل <b>{time.perf_counter() - t_pair:.1f}s</b>")
+        out.append((png, text))
+    return out or [(None, "ارزی تنظیم نشده.")]
+
+
+SRC_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XAUUSDT"]
+_NUM = ["①", "②", "③", "④", "⑤", "⑥"]
+_SRC_TEST = {"pair": None, "ts": 0.0, "rows": []}  # last live-test result (memory only)
+
+
+def _src_map() -> dict:
+    return settings().setdefault("price_sources", {})
+
+
+def _ago(ts: float) -> str:
+    if not ts:
+        return "—"
+    d = int(time.time() - ts)
+    if d < 60:
+        return f"{d} ثانیه پیش"
+    if d < 3600:
+        return f"{d // 60} دقیقه پیش"
+    return f"{d // 3600} ساعت پیش"
+
+
+async def view_sources(update, note: str = ""):
+    m = _src_map()
+    on_n = sum(1 for p in trading.PROVIDERS if trading.src_on(m, p["id"]))
+    used = trading.LAST_USED
+    head = (f"◉ در حال استفاده  ·  <b>{esc(trading.provider_name(used['id']))}</b>"
+            f"  ({used['ms']} ms · {_ago(used['ts'])})") if used["id"] else "◉ در حال استفاده  ·  <b>—</b>"
+    blocks = []
+    for i, p in enumerate(trading.PROVIDERS):
+        st = trading.STATS.get(p["id"]) or {}
+        on = trading.src_on(m, p["id"])
+        total = st.get("ok", 0) + st.get("fail", 0)
+        rate = f"{st['ok'] * 100 / total:.0f}%" if total else "—"
+        mark = "◉ " if used["id"] == p["id"] else ""
+        line1 = f"{_NUM[i]} <b>{esc(p['name'])}</b>  ·  {'روشن' if on else 'خاموش'}  {mark}".rstrip()
+        if st.get("price") is not None and not st.get("err"):
+            line2 = (f"   {esc(st['pair'])}  <b>{fmt_price(st['price'])}</b>  ·  "
+                     f"{st['ms']} ms  ·  {_ago(st['ts'])}")
+        elif st.get("err"):
+            line2 = f"   ✗ {esc(st['err'])}  ·  {_ago(st['ts'])}"
+        else:
+            line2 = "   هنوز درخواستی ثبت نشده"
+        line3 = f"   موفق {st.get('ok', 0)}  ·  ناموفق {st.get('fail', 0)}  ·  پایداری {rate}"
+        blocks.append("\n".join([line1, line2, line3]))
+    text = (
+        "◈ <b>منابع قیمت</b>\n\n"
+        "<blockquote>"
+        f"{head}\n"
+        f"⟳ فعال  ·  <b>{on_n}</b> از {len(trading.PROVIDERS)}"
+        "</blockquote>\n\n"
+        "<blockquote>" + "\n\n".join(blocks) + "</blockquote>\n"
+        "<i>منابع روشن به ترتیب شماره امتحان می‌شوند؛ اگر اولی جواب ندهد نوبت بعدی است. "
+        "به‌صورت پیش‌فرض فقط Binance Futures روشن است؛ برای فال‌بک، بقیه را روشن کن. "
+        "آمار فقط تا ریستارت بعدی نگه داشته می‌شود.</i>"
+    )
+    if note:
+        text += f"\n\n⚠ {esc(note)}"
+    btns = [B(f"{ON if m.get(p['id'], True) else OFF} {p['name']}", f"adm:srct:{p['id']}")
+            for p in trading.PROVIDERS]
+    kb = M([
+        btns[0:2], btns[2:4],
+        [B("⟲ تست زنده", "adm:srctest"), B(f"⌖ نماد: {settings().get('src_pair', 'BTCUSDT')}", "adm:srcpair")],
+        [B("↺ ریست آمار", "adm:srcreset"), B("‹ پنل ادمین", "adm:home")],
+    ])
+    await show(update, text, kb)
+
+
+async def view_sources_test(update):
+    pair = settings().get("src_pair", "BTCUSDT")
+    await show(update, f"⟲ <b>تست زنده</b>\n\nدر حال گرفتن قیمت <b>{esc(pair)}</b> از همه‌ی منابع…")
+    rows = await trading.probe_all(pair)
+    _SRC_TEST.update(pair=pair, ts=time.time(), rows=rows)
+    okp = sorted(r["price"] for r in rows if r["price"] is not None)
+    med = None
+    if okp:
+        n = len(okp)
+        med = okp[n // 2] if n % 2 else (okp[n // 2 - 1] + okp[n // 2]) / 2
+    m = _src_map()
+    lines = []
+    for r in rows:
+        on = trading.src_on(m, r["id"])
+        tag = "روشن" if on else "خاموش"
+        if r["price"] is not None:
+            dev = (r["price"] - med) / med * 100 if med else 0.0
+            lines.append(f"✓ <b>{esc(r['name'])}</b>  ·  {tag}\n"
+                         f"   <b>{fmt_price(r['price'])}</b>  ·  {r['ms']} ms  ·  انحراف {dev:+.3f}%")
+        else:
+            lines.append(f"✗ <b>{esc(r['name'])}</b>  ·  {tag}\n   {esc(r['err'] or 'خطا')}  ·  {r['ms']} ms")
+    good = [r for r in rows if r["price"] is not None]
+    fastest = min(good, key=lambda r: r["ms"]) if good else None
+    summ = [f"✓ پاسخ‌دهنده  ·  <b>{len(good)}</b> از {len(rows)}"]
+    if med is not None:
+        summ.append(f"≈ میانه‌ی قیمت‌ها  ·  <b>{fmt_price(med)}</b>")
+    if fastest:
+        summ.append(f"⚡ سریع‌ترین  ·  <b>{esc(fastest['name'])}</b> ({fastest['ms']} ms)")
+    text = (f"⟲ <b>نتیجه‌ی تست زنده</b>  ·  {esc(pair)}\n\n"
+            "<blockquote>" + "\n".join(summ) + "</blockquote>\n\n"
+            "<blockquote>" + "\n\n".join(lines) + "</blockquote>\n"
+            "<i>انحراف = فاصله‌ی قیمت هر منبع از میانه‌ی همه. منبعی که جواب می‌دهد، سریع است "
+            "و انحرافش نزدیک صفر است، بهترین گزینه است.</i>")
+    kb = M([[B("⟲ تست دوباره", "adm:srctest"), B("⌖ نماد بعدی", "adm:srcpairt")],
+            [B("‹ منابع قیمت", "adm:src")]])
+    await show(update, text, kb)
+
+
 def _safety_copies() -> int:
     d = BASE_DIR / "backups"
-    return len(list(d.glob("before_restore_*.db"))) if d.exists() else 0
+    return len(list(d.glob("before_restore_*.json.gz"))) if d.exists() else 0
 
 
 async def view_backup(update):
@@ -974,7 +2131,7 @@ async def view_backup(update):
         f"◷ نسخه‌های قبل از ریستور  ·  <b>{_safety_copies()}</b>\n"
         f"⟳ بکاپ خودکار  ·  <b>{backup_status}</b>"
         "</blockquote>\n\n"
-        "⇩ <b>گرفتن بکاپ</b>: یک فایل <code>.db</code> از کانال‌ها، معاملات، تاریخچه و تنظیمات.\n"
+        "⇩ <b>گرفتن بکاپ</b>: یک فایل <code>.json.gz</code> از کانال‌ها، معاملات، تاریخچه و تنظیمات.\n"
         "⇧ <b>ریستور</b>: همان فایل را برگردان؛ قبلش از دیتای فعلی خودکار نسخه گرفته می‌شود.\n"
         "⟳ بکاپ خودکار برای مالکان، داخل گفت‌وگوی خصوصی بات ارسال می‌شود."
     )
@@ -1055,18 +2212,28 @@ async def view_admin_user(update, aid: int, notice: str = ""):
 
 
 def _db_size() -> str:
-    try:
-        kb = DB_PATH.stat().st_size / 1024
-    except OSError:
+    """PostgreSQL database size (refreshed by the writer thread, never blocks)."""
+    sz = store.info().get("size")
+    if sz is None:
         return "—"
+    kb = sz / 1024
     return f"{kb:.0f} KB" if kb < 1024 else f"{kb / 1024:.1f} MB"
+
+
+def _db_health() -> str:
+    i = store.info()
+    if not i["ok"]:
+        return f"  ·  ⚠️ <b>قطع</b> ({esc(str(i['error'])[:60])})  ·  صف: {i['queued']}"
+    ping = f"{i['ping_ms']:.0f}ms" if i.get("ping_ms") is not None else "—"
+    return f"  ·  {ping}" + (f"  ·  صف نوشتن: {i['queued']}" if i["queued"] else "")
 
 
 async def view_status(update):
     t0 = time.perf_counter()
     price = await trading.get_price("BTCUSDT")
     ms = int((time.perf_counter() - t0) * 1000)
-    api = f"✅ آنلاین ({ms} ms)" if price is not None else "❌ در دسترس نیست"
+    api = (f"✅ آنلاین ({ms} ms) · {trading.provider_name(trading.LAST_USED['id'])}"
+           if price is not None else "❌ در دسترس نیست")
     tr = trades()
     pend, opn, unrep = _counts()
     closed = sum(1 for t in tr if t["status"] == "closed")
@@ -1085,7 +2252,7 @@ async def view_status(update):
         f"📦 بسته‌شده: <b>{closed}</b> (گزارش‌نشده {unrep})\n"
         f"🚫 کنسل‌شده: <b>{cancelled}</b>\n"
         f"📺 کانال‌ها: <b>{len(channels())}</b>\n"
-        f"🗄 دیتابیس: <b>{_db_size()}</b>"
+        f"🗄 دیتابیس: <b>PostgreSQL · {_db_size()}</b>{_db_health()}"
         "</blockquote>"
     )
     await show(update, text, M([[B("🔄 بروزرسانی", "adm:status"), B("⬅️ پنل ادمین", "adm:home")]]))
@@ -1136,7 +2303,7 @@ async def auto_backup(context: ContextTypes.DEFAULT_TYPE):
     try:
         tmp = make_backup()
         payload = tmp.read_bytes()
-        name = f"magical_org_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
+        name = f"magical_org_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.json.gz"
         for owner in owners:
             try:
                 await context.bot.send_document(
@@ -1269,6 +2436,8 @@ def _badge(t, ev: str, step=None):
         _, label = trading._pending_kind(t)
         return (label.upper(), "#2962FF" if t.get("order") == "limit" else "#F7A600")
     if ev == "entry":
+        if t.get("order") == "market":
+            return ("MARKET BUY" if t["side"] == "LONG" else "MARKET SELL", chart.UP)
         return ("OPENED", chart.UP)
     if ev == "reward":
         return (f"REWARD {fmt_step(step)}", chart.UP)
@@ -1417,7 +2586,7 @@ async def _post_event_raw(ch, t, ev: str, text: str, reply_to=None, price=None, 
     certainly not delivered (chart error / Telegram rejected it). On a timeout / network error
     the photo may already be in the channel, so we never send the text again (no duplicates)."""
     s = settings()
-    if s["img_events"].get(ev):
+    if s["img_events"].get(ev) or (t.get("fib") and ev in ("pending", "entry", "tp", "sl")):
         png = None
         try:
             png = await chart.snapshot(await trading._sess(), t, s.get("img_tf", "15m"), price,
@@ -1856,6 +3025,23 @@ async def on_edit_cb(update, context, p):
 
 # ====================== Input flows ======================
 
+async def liq_cookie_input(update, context, raw: str):
+    ud = context.user_data
+    coin, rng = ud.get("liq_ctx", ("BTC", liquidation.DEFAULT_RANGE))
+    try:
+        await update.effective_message.delete()          # do not leave the cookies in the chat
+    except Exception:
+        pass
+    try:
+        st = await liquidation.save_cookies(raw)
+    except liquidation.LiqError as ex:
+        await say(update, f"❌ {esc(str(ex))}", M([[B("✖️ انصراف", f"liq:{coin}:{rng}:s")]]))
+        return
+    ud.pop("state", None)
+    await say(update, f"✅ {st['count']} کوکی ذخیره شد و نشست قبلی ریست شد.\n\n" + liq_settings_text(),
+              liq_settings_kb(coin, rng))
+
+
 async def handle_state(update, context, st, text):
     ud = context.user_data
     if st == "ch_chat":
@@ -1876,6 +3062,8 @@ async def handle_state(update, context, st, text):
         add_channel(info["chat"], info["title"])
         await say(update, f"✅ کانال «{esc(info['title'])}» اضافه شد.",
                   M([[B("⬅️ بازگشت", "menu:channels")]]))
+    elif st == "liq_cookie":
+        await liq_cookie_input(update, context, text)
     elif st == "adm_add":
         if not re.fullmatch(r"\d{5,15}", text):
             await say(update, "❌ آیدی عددی تلگرام را بفرست (مثلاً <code>123456789</code>).", cancel_kb())
@@ -1930,6 +3118,87 @@ async def handle_state(update, context, st, text):
         ud.pop("state")
         await say(update, f"✓ ارسال نزدیک ورود: <b>{pct(v)}%</b> فاصله‌ی SL تا Entry",
                   M([[B("‹ تنظیمات پندینگ", "set:pend")]]))
+    elif st == "st1_pairs":
+        new = []
+        for tok in re.split(r"[\s,،;]+", text.translate(trading._DIGITS)):
+            pair = trading.normalize_pair(tok)[0] if re.search(r"[A-Za-z]", tok) else None
+            if pair and pair not in new:
+                new.append(pair)
+        out = list(settings().get("st1_pairs") or [])
+        out += [p for p in new if p not in out]
+        if not new or len(out) > ST1_MAX_PAIRS:
+            await say(update, f"✕ یک نماد معتبر بفرست، مثلاً <code>BTC</code> (جمعاً حداکثر {ST1_MAX_PAIRS} ارز).",
+                      M([[B("✕ انصراف", "st1:pairs")]]))
+            return
+        settings()["st1_pairs"] = out
+        save()
+        ud.pop("state", None)
+        await say(update, _st1_pairs_text("✓ اضافه شد."), _st1_pairs_kb())
+    elif st in ("st1_bal", "st1_rp"):
+        nums = re.findall(r"\d+(?:\.\d+)?", text.translate(trading._DIGITS).replace("٫", ".").replace(",", ""))
+        try:
+            if st == "st1_bal":
+                bal = float(nums[0])
+                rpv = float(nums[1]) if len(nums) > 1 else None
+                if bal <= 0 or (rpv is not None and not 0 < rpv <= 100):
+                    raise ValueError
+                settings()["st1_balance"] = bal
+                if rpv is not None:
+                    settings()["st1_risk_pct"] = rpv
+            else:
+                rpv = float(nums[0])
+                if not 0 < rpv <= 100:
+                    raise ValueError
+                settings()["st1_risk_pct"] = rpv
+        except (ValueError, IndexError):
+            await say(update, "✕ یک عدد معتبر بفرست." + (" مثلاً <code>2500</code>" if st == "st1_bal"
+                                                         else " مثلاً <code>1.5</code> (بین 0 تا 100)"),
+                      M([[B("✕ انصراف", "st1:risk")]]))
+            return
+        save()
+        ud.pop("state", None)
+        await say(update, _st1_risk_text("✓ ذخیره شد."), _st1_risk_kb())
+    elif st == "st1_minrows":
+        try:
+            n = int(text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")))
+            if not 1 <= n <= 50:
+                raise ValueError
+        except ValueError:
+            await say(update, "✕ یک عدد صحیح بین 1 تا 50 بفرست، مثلاً <code>5</code>",
+                      M([[B("✕ انصراف", "st1:home")]]))
+            return
+        settings()["st1_min_rows"] = n
+        save()
+        ud.pop("state", None)
+        await say(update, f"✓ حداقل نقدینگی دسته‌ای: <b>{n}</b> ردیف چسبیده",
+                  M([[B("‹ اتوتریدینگ", "st1:home")]]))
+    elif st == "st1_liq":
+        raw = text.strip().translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")).lower()
+        mult = 60 if raw.endswith(("m", "min")) else 1
+        try:
+            v = int(float(raw.rstrip("minsec ")) * mult)
+            if not ST1_LIQ_MIN <= v <= ST1_LIQ_MAX:
+                raise ValueError
+        except ValueError:
+            await say(update, f"✕ عددی بین {ST1_LIQ_MIN} تا {ST1_LIQ_MAX} (ثانیه) بفرست، مثلاً <code>90</code>",
+                      M([[B("✕ انصراف", "st1:liq")]]))
+            return
+        settings()["st1_liq_every"] = v
+        save()
+        ud.pop("state", None)
+        await say(update, _st1_liq_text(f"✓ از این به بعد هر {_dur(v)} خوانده می‌شود."), _st1_liq_kb())
+    elif st == "st1_win":
+        parts = [x for x in re.split(r"\s*(?:-|–|—|تا|to)\s*", text.strip()) if x]
+        a = parse_hhmm(parts[0]) if len(parts) == 2 else None
+        b = parse_hhmm(parts[1]) if len(parts) == 2 else None
+        if not a or not b or a >= b:
+            await say(update, "✕ این‌طور بفرست: <code>15:30-18:30</code> (شروع قبل از پایان).",
+                      M([[B("✕ انصراف", "st1:home")]]))
+            return
+        settings()["st1_start"], settings()["st1_end"] = a, b
+        save()
+        ud.pop("state", None)
+        await say(update, f"✓ بازه‌ی ترید: <b>{a} تا {b}</b>", M([[B("‹ اتوتریدینگ", "st1:home")]]))
     elif st == "set_autotime":
         hhmm = parse_hhmm(text)
         if not hhmm:
@@ -1967,8 +3236,9 @@ async def handle_state(update, context, st, text):
 
 async def handle_signal(update, context, text):
     parsed = trading.parse_signal(text)
-    if isinstance(parsed, str):
-        await say(update, f"❌ {esc(parsed)}\n\nقالب درست:\n{SIGNAL_FORMAT}", back_kb())
+    if "error" in parsed:
+        fmt = f"\n\n✅ <b>قالب درست:</b>\n{SIGNAL_FORMAT}" if parsed["show_format"] else ""
+        await say(update, parsed["error"] + fmt, back_kb())
         return
     if not channels():
         await say(update, "❌ اول یک کانال اضافه کن.", M([[B("📺 کانال‌ها", "menu:channels")]]))
@@ -1978,11 +3248,16 @@ async def handle_signal(update, context, text):
         await say(update, f"❌ قیمت <code>{esc(parsed['pair'])}</code> از Binance/Bybit پیدا نشد؛ نماد را چک کن.",
                   back_kb())
         return
-    if err := trading.cancel_check(parsed["entry"], parsed.get("cancel"), price):
-        await say(update, f"❌ {esc(err)}", back_kb())
-        return
-    parsed["price"] = price
-    parsed["order"] = trading.order_type(parsed["side"], parsed["entry"], price)
+    if parsed.get("market"):  # «Int Market»: Entry = live price
+        if err := trading.finalize_market(parsed, price):
+            await say(update, f"❌ {esc(err)}", back_kb())
+            return
+    else:
+        if err := trading.cancel_check(parsed["entry"], parsed.get("cancel"), price):
+            await say(update, f"❌ {esc(err)}", back_kb())
+            return
+        parsed["price"] = price
+        parsed["order"] = trading.order_type(parsed["side"], parsed["entry"], price)
     context.user_data["draft"] = parsed
     await say(update, *_preview(parsed))
 
@@ -1994,7 +3269,11 @@ def _preview(parsed):
     btns = [B(f"📤 {c['title']}", f"sig:post:{c['key']}") for c in channels()]
     kb = [btns[i:i + 2] for i in range(0, len(btns), 2)]  # two columns
     note = ""
-    if settings().get("near_on"):
+    market = bool(parsed.get("market"))
+    if market:
+        note = ("\n⚡ <b>ورود مارکت</b>: با زدن کانال، همین الان با قیمت لحظه‌ای وارد می‌شود "
+                "(بدون پندینگ) و پوزیشن بلافاصله باز می‌شود.")
+    elif settings().get("near_on"):
         band = near_band(parsed)
         if is_near(parsed, price):
             note = "\n⌖ قیمت همین الان نزدیک Entry است؛ فوری پست می‌شود."
@@ -2008,8 +3287,10 @@ def _preview(parsed):
                         f"({pct(settings()['near_pct'])}% فاصله‌ی SL تا Entry · "
                         f"{fmt_price(band)} تا Entry).")
             kb.append([B(f"{ON if now else OFF} ⚡ ارسال فوری همین پست", "sig:now")])
+    kb.append([B(f"{ON if market else OFF} ⚡ ورود مارکت", "sig:mkt")])
     kb.append([B("✖️ لغو", "sig:cancel")])
-    text = (f"👀 <b>پیش‌نمایش</b>\n\n{trading.pending_text(parsed)}\n\n"
+    body = trading.market_text(parsed) if market else trading.pending_text(parsed)
+    text = (f"👀 <b>پیش‌نمایش</b>\n\n{body}\n\n"
             f"💵 قیمت لحظه‌ای {esc(parsed['symbol'])}: <b>{fmt_price(price)}</b>{note}")
     return text, M(kb)
 
@@ -2046,7 +3327,7 @@ RESTORE_HOWTO = (
     "۳) خلاصه را چک کن و «⇧ بله، ریستور کن» را بزن\n"
     "<i>از دیتای فعلی خودکار یک نسخه گرفته می‌شود. فقط مالک می‌تواند ریستور کند.</i>"
 )
-BACKUP_CAPTION = ("💾 <b>بکاپ دیتابیس</b> (SQLite)\n"
+BACKUP_CAPTION = ("💾 <b>بکاپ دیتابیس</b> (PostgreSQL)\n"
                   "کانال‌ها، معاملات، تاریخچه و تنظیمات\n\n" + RESTORE_HOWTO)
 
 MAX_BACKUP_MB = 20  # Telegram bots can download files up to 20 MB
@@ -2055,6 +3336,14 @@ MAX_BACKUP_MB = 20  # Telegram bots can download files up to 20 MB
 @admin_only
 async def on_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
+    if ud.get("state") == "liq_cookie" and is_owner(update.effective_user.id):
+        doc = update.message.document
+        if doc.file_size and doc.file_size > 1024 * 1024:
+            await say(update, "❌ فایل کوکی بزرگ‌تر از ۱ مگابایت است.")
+            return
+        raw = bytes(await (await doc.get_file()).download_as_bytearray()).decode("utf8", "ignore")
+        await liq_cookie_input(update, context, raw)
+        return
     if ud.get("state") != "restore_wait" or not is_owner(update.effective_user.id):
         await say(update, "📎 برای ریستور، از 🛡 پنل ادمین ← ▦ بکاپ و ریستور ← ⇧ ریستور بکاپ شروع کن.", home_kb(update.effective_user.id))
         return
@@ -2062,7 +3351,7 @@ async def on_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if doc.file_size and doc.file_size > MAX_BACKUP_MB * 1024 * 1024:
         await say(update, f"❌ فایل بزرگ‌تر از {MAX_BACKUP_MB} مگابایت است.", cancel_kb())
         return
-    fd, tmp = tempfile.mkstemp(suffix=".db")
+    fd, tmp = tempfile.mkstemp(suffix=".json.gz")
     os.close(fd)
     try:
         await (await doc.get_file()).download_to_drive(tmp)
@@ -2076,7 +3365,7 @@ async def on_doc(update: Update, context: ContextTypes.DEFAULT_TYPE):
         Path(old).unlink(missing_ok=True)
     ud["restore_file"] = tmp
     await say(update, "⇧ <b>بکاپ معتبر است</b>\n\n<blockquote>"
-                      f"📄 {esc(doc.file_name or 'backup.db')}\n"
+                      f"📄 {esc(doc.file_name or 'backup.json.gz')}\n"
                       f"📺 کانال‌ها: <b>{info['channels']}</b>\n"
                       f"📋 معاملات: <b>{info['trades']}</b> (فعال: {info['active']})\n"
                       f"🛡 ادمین‌ها: <b>{info['admins']}</b></blockquote>\n"
@@ -2094,8 +3383,11 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ud = context.user_data
     uid = update.effective_user.id
 
-    if a == "adm" and len(p) > 1 and not is_owner(uid):
+    if a in ("adm", "st1") and len(p) > 1 and not is_owner(uid):
         await q.answer("⛔ این بخش فقط برای مالک است.", show_alert=True)
+        return
+    if a == "liq" and len(p) > 1 and p[1] == "wait":
+        await q.answer("◌ درخواستت در حال انجام است؛ چند ثانیه صبر کن.")
         return
     await q.answer()
 
@@ -2112,6 +3404,58 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif a == "trp":
         await view_trades(update, int(p[1]), p[2] if len(p) > 2 else "a")
+
+    elif a == "liq":
+        # liq:<COIN>[:<range>][:g|:m|:c|:b]   g = get data, m = open range list, c = open symbol list, b = close it, no suffix = just select
+        rest = p[2:]
+        coin = p[1].upper() if len(p) > 1 else "BTC"
+        rng = next((x for x in rest if x in liquidation.RANGES), liquidation.DEFAULT_RANGE)
+        if ud.get("state") == "liq_cookie":
+            ud.pop("state", None)
+        if {"s", "k", "x", "t"} & set(rest):
+            if not is_owner(uid):
+                await q.answer("⛔ تنظیمات حساب فقط برای مالک است.", show_alert=True)
+                return
+            if "k" in rest:
+                ud["state"] = "liq_cookie"
+                ud["liq_ctx"] = (coin, rng)
+                await show(update, "🍪 <b>ثبت کوکی</b>\n\nکوکی‌های CoinGlass را همین‌جا به‌صورت پیام (یا فایل .json/.txt) بفرست.\n"
+                                   "<i>پیام بعد از خواندن پاک می‌شود. این کوکی‌ها معادل ورود به حساب‌اند؛ به کسی نده.</i>",
+                           M([[B("✖️ انصراف", f"liq:{coin}:{rng}:s")]]))
+                return
+            note = ""
+            if "x" in rest:
+                await liquidation.clear_cookies()
+            if "t" in rest:
+                await show(update, liq_settings_text() + "\n\n◌ در حال تست ورود… (حدود ۳۰ ثانیه)", liq_loading_kb())
+                try:
+                    r = await asyncio.wait_for(liquidation.test_login(), 120)
+                    if r["ok"]:
+                        note = "✅ <b>ورود موفق</b>؛ حساب با کوکی وارد شده است."
+                    elif r["gate"]:
+                        note = "❌ <b>ورود نشد</b>؛ بازه‌های محدود هنوز «Sign in» می‌خواهند. کوکی منقضی یا ناقص است."
+                    else:
+                        note = "❌ <b>ورود نشد</b>؛ دکمه‌ی Sign in هنوز در صفحه است. کوکی را دوباره بفرست."
+                    if r["note"]:
+                        note += f"\n<i>{esc(r['note'])}</i>"
+                except liquidation.LiqError as ex:
+                    note = f"❌ {esc(str(ex))}"
+                except asyncio.TimeoutError:
+                    note = "❌ تست زمان‌بر شد؛ بعداً دوباره امتحان کن."
+                except Exception:
+                    log.exception("liquidation login test failed")
+                    note = "❌ خطای ناشناخته در تست."
+            await show(update, liq_settings_text(note), liq_settings_kb(coin, rng))
+            return
+        if "m" in rest or "b" in rest or "c" in rest:
+            kb = (liq_range_kb(coin, rng) if "m" in rest else liq_coin_kb(coin, rng) if "c" in rest
+                  else liq_kb(coin, rng))
+            try:
+                await update.callback_query.edit_message_reply_markup(reply_markup=kb)
+            except BadRequest:
+                pass
+        else:
+            await view_liquidation(update, coin, "g" in rest or "r" in rest, rng)
 
     # ---------- auto report ----------
     elif a == "auto":
@@ -2144,6 +3488,214 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _reschedule_auto(context.job_queue)
             await view_auto(update)
 
+    # ---------- auto-trading ----------
+    elif a == "st1":
+        if not is_owner(uid):
+            return
+        sub = p[1]
+        s = settings()
+        if sub == "home":
+            await reset_flow(ud)
+            await view_st1(update)
+        elif sub == "toggle":
+            if not s.get("st1_on") and not _st1_channels():
+                await view_st1(update, "✕ اول کانال ارسال اتوتریدینگ را انتخاب کن.")
+                return
+            s["st1_on"] = not s.get("st1_on")
+            save()
+            await view_st1(update)
+        elif sub in ("ch", "setch"):
+            if sub == "setch" and get_channel(p[2]):
+                cur = [c["key"] for c in _st1_channels()]
+                if p[2] in cur:
+                    cur.remove(p[2])
+                else:
+                    cur.append(p[2])
+                s["st1_channels"] = cur
+                save()
+            sel = {c["key"] for c in _st1_channels()}
+            btns = [B(f"{'✓ ' if c['key'] in sel else ''}{c['title']}", f"st1:setch:{c['key']}")
+                    for c in channels()]
+            kb = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+            kb.append([B("‹ اتوتریدینگ", "st1:home")])
+            await show(update, "▣ <b>کانال‌های ارسال اتوتریدینگ</b>\n\nمعاملات خودکار به <b>همه‌ی کانال‌های تیک‌خورده</b> "
+                               "ارسال می‌شوند؛ با لمس هر کانال، انتخابش را روشن/خاموش کن. "
+                               "معاملات دستی هر کانالی که خودت انتخاب کنی. برای جدا بودن، یک کانال دیگر "
+                               "از «کانال‌ها» اضافه کن.\n"
+                               f"<i>انتخاب‌شده: {len(sel)}</i>", M(kb))
+        elif sub == "pairs":
+            ud.pop("state", None)
+            await show(update, _st1_pairs_text(), _st1_pairs_kb())
+        elif sub == "tg":
+            pair = p[2]
+            cur = list(s.get("st1_pairs") or [])
+            note = ""
+            if pair in cur:
+                if len(cur) == 1:
+                    note = "✕ حداقل یک ارز باید انتخاب باشد."
+                else:
+                    cur.remove(pair)
+            elif len(cur) >= ST1_MAX_PAIRS:
+                note = f"✕ حداکثر {ST1_MAX_PAIRS} ارز."
+            else:
+                cur.append(pair)
+            if not note:
+                s["st1_pairs"] = cur
+                save()
+            await show(update, _st1_pairs_text(note), _st1_pairs_kb())
+        elif sub == "padd":
+            ud["state"] = "st1_pairs"
+            await show(update, "✎ <b>نماد دیگر</b>\n\nنماد را بفرست، مثلاً <code>BTC</code> "
+                               "(چند نماد با فاصله هم می‌شود). به انتخاب فعلی اضافه می‌شود.",
+                       M([[B("✕ انصراف", "st1:pairs")]]))
+        elif sub == "minrows":
+            ud["state"] = "st1_minrows"
+            await show(update, "▦ <b>حداقل نقدینگی دسته‌ای</b>\n\n"
+                               f"الان: <b>{_st1_min_rows()}</b> ردیف (پیش‌فرض 5)\n"
+                               "تعداد ردیف‌های <b>چسبیده به هم</b> برای دسته حساب شدن؛ حجم مهم نیست.\n"
+                               "کمتر از آن «تکی» است. عدد جدید را بفرست.",
+                       M([[B("✕ انصراف", "st1:home")]]))
+        elif sub in ("liq", "liqset", "liqc"):
+            note = ""
+            if sub == "liqc":
+                ud["state"] = "st1_liq"
+                await show(update, "✎ <b>آپدیت نقدینگی</b>\n\nعدد را به <b>ثانیه</b> بفرست، مثلاً <code>90</code> "
+                                   f"(بین {ST1_LIQ_MIN} تا {ST1_LIQ_MAX}).", M([[B("✕ انصراف", "st1:liq")]]))
+                return
+            if sub == "liqset" and len(p) > 2 and p[2].isdigit():
+                v = max(ST1_LIQ_MIN, min(ST1_LIQ_MAX, int(p[2])))
+                s["st1_liq_every"] = v
+                save()
+                note = f"✓ از این به بعد هر {_dur(v)} خوانده می‌شود."
+            ud.pop("state", None)
+            await show(update, _st1_liq_text(note), _st1_liq_kb())
+        elif sub == "win":
+            ud["state"] = "st1_win"
+            await show(update, "◷ <b>بازه‌ی باز کردن ترید</b>\n\nبه وقت ایران بفرست، مثلاً "
+                               "<code>15:30-18:30</code>", M([[B("✕ انصراف", "st1:home")]]))
+        elif sub == "test":
+            cur = s.get("st1_pairs") or []
+            base = [liquidation.PAIRS[c] for c in liquidation.COINS]
+            allp = cur + [x for x in base if x not in cur]
+            pick = p[2] if len(p) > 2 else None
+            if pick is None and (len(cur) > 1 or ud.get("st1_pick")):
+                ud.pop("st1_pick", None)
+                pick = "ask"
+            elif pick is None:
+                pick = cur[0] if cur else "all"
+            if pick == "ask":
+                btns = [B(("✓ " if x in cur else "") + (trading.normalize_pair(x)[1] or x), f"st1:test:{x}")
+                        for x in allp]
+                kb = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+                kb.append([B("◈ همه‌ی ارزهای انتخاب‌شده", "st1:test:all")])
+                kb.append([B("‹ اتوتریدینگ", "st1:home")])
+                await show(update, "◈ <b>تست همین الان</b>\n\nکدام ارز را تست کنم؟\n"
+                                   "<i>✓ = ارزهای انتخاب‌شده‌ی اتوتریدینگ</i>", M(kb))
+                return
+            only = None if pick == "all" else pick
+            await show(update, "◈ در حال محاسبه…\n<i>دریافت نقدینگی تا یک دقیقه طول می‌کشد</i>\n⏱ 0s",
+                       M([[B("‹ اتوتریدینگ", "st1:home")]]))
+            msg = update.callback_query.message
+            prog, t_all = {}, time.perf_counter()
+
+            async def _tick():
+                while True:
+                    await asyncio.sleep(2)
+                    try:
+                        await msg.edit_text(
+                            "◈ در حال محاسبه…\n"
+                            f"{esc(prog.get('pair', ''))} · {prog.get('phase', '')} {prog.get('pct', 0)}٪\n"
+                            f"⏱ <b>{time.perf_counter() - t_all:.0f}</b> ثانیه",
+                            parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+            tick = asyncio.create_task(_tick())
+            try:
+                results = await _st1_test(only, prog)
+            finally:
+                tick.cancel()
+            total = time.perf_counter() - t_all
+            for png, cap in results:
+                try:
+                    if png and len(cap) <= 1000:
+                        await msg.reply_photo(png, caption=cap, parse_mode=ParseMode.HTML)
+                    else:
+                        if png:
+                            await msg.reply_photo(png)
+                        await msg.reply_text(cap, parse_mode=ParseMode.HTML)
+                except Exception:
+                    log.exception("st1 test send failed")
+            await msg.reply_text(f"✓ <b>تست تمام شد</b>  ·  ⏱ <b>{total:.1f}</b> ثانیه\n<i>چیزی در کانال پست نشد</i>",
+                                 parse_mode=ParseMode.HTML,
+                                 reply_markup=M([[B("⟲ دوباره", f"st1:test:{pick}"), B("‹ اتوتریدینگ", "st1:home")]]))
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+        elif sub == "pos":
+            await view_st1_pos(update)
+        elif sub in ("pic", "pch"):
+            t = get_trade(int(p[2])) if len(p) > 2 and p[2].isdigit() else None
+            if not t or t.get("auto") != "st1" or t["status"] not in ("open", "pending"):
+                await view_st1_pos(update, "ℹ️ این پوزیشن دیگر فعال نیست.")
+                return
+            cur = await trading.get_price(t["pair"])
+            if cur is None:
+                await view_st1_pos(update, "❌ قیمت در دسترس نیست.")
+                return
+            try:
+                if sub == "pic":  # private: only to the owner who pressed the button
+                    png, cap = await _st1_pic(t, cur)
+                    if not png:
+                        raise RuntimeError("کندل‌ها دریافت نشد")
+                    await q.message.reply_photo(png, caption=cap, parse_mode=ParseMode.HTML)
+                    notice = ""
+                else:  # post to every channel that carries this same signal
+                    sent = []
+                    async with LOCK:
+                        same = [x for x in auto_trades()
+                                if x["pair"] == t["pair"] and x["side"] == t["side"]
+                                and x["entry"] == t["entry"] and x["tp"] == t["tp"]
+                                and x["sl"] == t["sl"] and x.get("day") == t.get("day")
+                                and x["status"] in ("open", "pending")]
+                        for x in same:
+                            chx = get_channel(x["channel"])
+                            if chx:
+                                await _send_pic(chx, x, cur)
+                                sent.append(esc(chx["title"]))
+                    notice = f"✓ عکس {esc(t['symbol'])} در «{' · '.join(sent) or '—'}» ارسال شد."
+            except Exception as ex:
+                log.exception("st1 pic failed for trade %s", t.get("id"))
+                notice = f"❌ ارسال عکس ناموفق: <code>{esc(str(ex))}</code>"
+            await view_st1_pos(update, notice)
+        elif sub == "stats":
+            await show(update, _st1_report(), _st1_report_kb())
+        elif sub == "risk":
+            ud.pop("state", None)
+            await show(update, _st1_risk_text(), _st1_risk_kb())
+        elif sub == "rp":
+            try:
+                v = float(p[2])
+                if 0 < v <= 100:
+                    s["st1_risk_pct"] = v
+                    save()
+            except (ValueError, IndexError):
+                pass
+            await show(update, _st1_risk_text(), _st1_risk_kb())
+        elif sub == "rpc":
+            ud["state"] = "st1_rp"
+            await show(update, "◎ <b>ریسک دلخواه</b>\n\nدرصد ریسک هر ترید را بفرست، مثلاً <code>1.5</code>",
+                       M([[B("✕ انصراف", "st1:risk")]]))
+        elif sub == "bal":
+            ud["state"] = "st1_bal"
+            await show(update, "▣ <b>سرمایه</b>\n\nمقدار سرمایه را به دلار بفرست، مثلاً <code>2500</code>\n"
+                               "<i>می‌توانی ریسک را هم بعدش بنویسی: <code>2500 1.5</code></i>",
+                       M([[B("✕ انصراف", "st1:risk")]]))
+        elif sub == "reset":
+            s["st1_done"] = {}
+            save()
+            await view_st1(update, "✓ محدودیت «یک ترید در روز» برای امروز ریست شد.")
+
     # ---------- admin panel ----------
     elif a == "adm":
         sub = p[1]
@@ -2154,6 +3706,34 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await view_admins(update)
         elif sub == "status":
             await view_status(update)
+        elif sub == "src":
+            await view_sources(update)
+        elif sub == "srct":
+            m = _src_map()
+            pid = p[2]
+            if pid in {x["id"] for x in trading.PROVIDERS}:
+                now_on = trading.src_on(m, pid)
+                others = [x["id"] for x in trading.PROVIDERS if x["id"] != pid and trading.src_on(m, x["id"])]
+                if now_on and not others:
+                    await view_sources(update, "حداقل یک منبع باید روشن بماند.")
+                    return
+                m[pid] = not now_on
+                save()
+            await view_sources(update)
+        elif sub == "srctest":
+            await view_sources_test(update)
+        elif sub in ("srcpair", "srcpairt"):
+            cur = settings().get("src_pair", "BTCUSDT")
+            settings()["src_pair"] = SRC_PAIRS[(SRC_PAIRS.index(cur) + 1) % len(SRC_PAIRS)] if cur in SRC_PAIRS else SRC_PAIRS[0]
+            save()
+            await (view_sources_test(update) if sub == "srcpairt" else view_sources(update))
+        elif sub == "srcreset":
+            trading.reset_stats()
+            await view_sources(update)
+        elif sub == "onlinetog":
+            settings()["online_msg_on"] = not settings().get("online_msg_on", True)
+            save()
+            await view_admin(update)
         elif sub == "bk":
             await reset_flow(ud)
             await view_backup(update)
@@ -2165,7 +3745,7 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif sub == "backupdays":
             ud["state"] = "set_backup_days"
             await show(update, "⟳ <b>فاصله‌ی بکاپ خودکار</b>\n\n"
-                               "هر چند روز یک فایل بکاپ SQLite برای مالکان در گفت‌وگوی خصوصی بات ارسال شود؟\n"
+                               "هر چند روز یک فایل بکاپ دیتابیس برای مالکان در گفت‌وگوی خصوصی بات ارسال شود؟\n"
                                "یک عدد بین <b>1</b> تا <b>90</b> بفرست.",
                        M([[B("✕ انصراف", "adm:bk")]]))
         elif sub == "poll":
@@ -2220,7 +3800,7 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tmp = None
             try:
                 tmp = make_backup()
-                name = f"magical_org_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
+                name = f"magical_org_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.json.gz"
                 await q.message.reply_document(document=tmp.read_bytes(), filename=name,
                                                caption=BACKUP_CAPTION, parse_mode=ParseMode.HTML)
             except Exception as ex:
@@ -2245,7 +3825,7 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reset_flow(ud)
             ud["state"] = "restore_wait"
             await show(update, "⇧ <b>ریستور بکاپ</b>\n\n"
-                               "فایل بکاپ (<code>.db</code>) را همین‌جا به‌صورت <b>فایل</b> بفرست.\n"
+                               "فایل بکاپ (<code>.json.gz</code>) را همین‌جا به‌صورت <b>فایل</b> بفرست.\n"
                                "قبل از جایگزینی، از دیتای فعلی خودکار بکاپ گرفته می‌شود.",
                        M([[B("✕ انصراف", "adm:bk")]]))
         elif sub == "restoreok":
@@ -2282,7 +3862,7 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show(update, "🔄 <b>ریستارت بات</b>\n\nبات چند ثانیه آفلاین می‌شود و سرویس systemd دوباره آن را بالا می‌آورد.",
                        confirm_kb("adm:restartok", "adm:home", "✅ ریستارت"))
         elif sub == "restartok":
-            await show(update, "🔄 در حال ریستارت… چند ثانیه‌ی دیگر /start را بزن.")
+            await show(update, "🔄 در حال ریستارت… چند ثانیه‌ی دیگر پیام «بات آنلاین شد» برایت می‌آید.")
             asyncio.get_running_loop().call_later(1.0, os.kill, os.getpid(), signal.SIGTERM)
 
     # ---------- channels ----------
@@ -2334,10 +3914,64 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
             d_["send_now"] = not d_.get("send_now", False)
             await show(update, *_preview(d_))
             return
+        if p[1] == "mkt":  # toggle market entry on this signal
+            d_ = ud.get("draft")
+            if not d_:
+                await show(update, "⌛️ پیش‌نویس منقضی شده؛ سیگنال را دوباره بفرست.", back_kb())
+                return
+            if d_.get("market"):
+                lim = d_.pop("_limit", None)
+                if not lim:
+                    await show(update, *_preview(d_))
+                    await q.message.reply_text("ℹ️ این سیگنال با «Int Market» آمده؛ برای پندینگ، Int را عدد بنویس و دوباره بفرست.")
+                    return
+                d_.update(lim, market=False)
+                d_["order"] = trading.order_type(d_["side"], d_["entry"], d_["price"])
+            else:
+                price = await trading.get_price(d_["pair"])
+                if price is None:
+                    await show(update, *_preview(d_))
+                    await q.message.reply_text("❌ قیمت لحظه‌ای دریافت نشد.")
+                    return
+                keep = {k: d_.get(k) for k in ("entry", "cancel", "rr", "order", "price")}
+                if err := trading.finalize_market(d_, price):
+                    await show(update, *_preview(d_))
+                    await q.message.reply_text(f"❌ {err}")
+                    return
+                d_["_limit"] = keep
+            await show(update, *_preview(d_))
+            return
         draft = ud.pop("draft", None)
         ch = get_channel(p[2])
         if not draft or not ch:
             await show(update, "⌛️ پیش‌نویس منقضی شده؛ سیگنال را دوباره بفرست.", back_kb())
+            return
+        if draft.get("market"):
+            async with LOCK:
+                price = await trading.get_price(draft["pair"])  # fresh price at the moment of posting
+                if price is None:
+                    ud["draft"] = draft
+                    await show(update, "❌ قیمت لحظه‌ای دریافت نشد؛ دوباره امتحان کن.", back_kb())
+                    return
+                if err := trading.finalize_market(draft, price):
+                    await show(update, f"❌ {esc(err)}", back_kb())
+                    return
+                t = create_trade(draft, ch, uid)
+                now = datetime.now(timezone.utc).isoformat()
+                t.update(status="open", opened_at=now, posted_at=now, last_price=price,
+                         risk0=abs(t["entry"] - t["sl"]))
+                try:
+                    t["open_msg_id"] = await _post_event(ch, t, "entry", trading.market_text(t),
+                                                         None, price)
+                    save()
+                except Exception as ex:
+                    remove_trade(t["id"])
+                    await show(update, f"❌ ارسال ناموفق: <code>{esc(str(ex))}</code>", back_kb())
+                    return
+                await _cancel_opposite(t)
+            await show(update, f"⚡ معامله‌ی <b>#{t['id']}</b> با <b>ورود مارکت</b> در «{esc(ch['title'])}» "
+                               f"باز شد ({fmt_price(t['entry'])}) و زیر نظر است.",
+                       M([[B("● پوزیشن‌ها", "trp:0:o"), B("⬅️ بازگشت", "menu:home")]]))
             return
         async with LOCK:
             t = create_trade(draft, ch, uid)
@@ -2391,6 +4025,38 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await view_trades(update, 0, kind, notice)
                 return
             try:
+                if p[1] == "mkt" and t["status"] in ("waiting", "pending"):
+                    cur = await trading.get_price(t["pair"])
+                    if cur is None:
+                        await view_trades(update, 0, kind, "❌ قیمت لحظه‌ای دریافت نشد؛ دوباره امتحان کن.")
+                        return
+                    probe = dict(t)
+                    if err := trading.finalize_market(probe, cur):
+                        await view_trades(update, 0, kind, f"❌ #{t['id']}: {esc(err)}")
+                        return
+                    snap = dict(t)
+                    now = datetime.now(timezone.utc).isoformat()
+                    was_pending = t["status"] == "pending"
+                    t.update(entry=probe["entry"], price=cur, market=True, order="market", cancel=None,
+                             rr=probe["rr"], status="open", opened_at=now, last_price=cur,
+                             risk0=abs(probe["entry"] - t["sl"]),
+                             steps=reward_steps(settings()["reward_every"], probe["rr"]))
+                    t.setdefault("posted_at", now)
+                    try:
+                        if was_pending:  # Pending post exists: reply under it
+                            t["open_msg_id"] = await _post_event(ch, t, "entry", trading.market_open_text(t),
+                                                                 t["pending_msg_id"], cur)
+                        else:  # never posted: one clean market post
+                            t["open_msg_id"] = await _post_event(ch, t, "entry", trading.market_text(t),
+                                                                 None, cur)
+                    except Exception:
+                        t.clear()
+                        t.update(snap)  # post failed: leave the trade exactly as it was
+                        raise
+                    save()
+                    await _cancel_opposite(t)
+                    await view_trades(update, 0, kind, f"⚡ #{t['id']} با قیمت مارکت {fmt_price(cur)} وارد شد.")
+                    return
                 if p[1] == "cancel" and t["status"] == "waiting":
                     t["status"] = "cancelled"  # never posted, nothing to reply to
                 elif p[1] == "cancel" and t["status"] == "pending":
@@ -2444,6 +4110,11 @@ async def on_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 sa.append(uid)
             save()
             await (view_admins if len(p) > 2 and p[2] == "a" else view_settings)(update)
+            return
+        if p[1] == "slsilent":
+            settings()["silent_sl_after_reward"] = not settings().get("silent_sl_after_reward", True)
+            save()
+            await view_settings(update)
             return
         if p[1] == "rewtoggle":
             settings()["reward_on"] = not settings()["reward_on"]
@@ -2672,6 +4343,8 @@ async def _process(t, cur):
                 return
             t["last_price"] = cur
             return
+        if t.get("auto") == "st1" and not _st1_inside():
+            return  # outside the trade window: st1_job cancels this pending
         t["open_msg_id"] = await _post_event(ch, t, "entry", trading.open_text(t),
                                              t["pending_msg_id"], cur)
         t["status"] = "open"
@@ -2684,6 +4357,7 @@ async def _process(t, cur):
     d = 1 if t["side"] == "LONG" else -1
     r = d * (cur - t["entry"]) / risk
     steps = [s for s in t["steps"] if s < t["rr"]] if settings()["reward_on"] else []
+    t["max_r"] = max(t.get("max_r", float("-inf")), r)  # best R ever reached (silent-stop rule)
 
     if r >= t["rr"]:
         for s in steps:
@@ -2718,7 +4392,12 @@ async def _process(t, cur):
         if r <= floor:
             t["result_r"] = round(floor, 2)
             t["outcome"] = "be" if abs(floor) < 0.005 else "sl"
-            await _post_event(ch, t, _final_ev(t), trading.final_text(t), t["open_msg_id"], cur)
+            # Reached the 1st reward, then fell back to the stop: keep the channel quiet,
+            # but the trade is still a closed SL here (stats, reports).
+            first_step = (t["steps"][0] if t.get("steps") else 0) or settings().get("reward_every") or 1
+            had_reward = bool(t["rewards_hit"]) or t["max_r"] >= first_step - 1e-9
+            if not (settings().get("silent_sl_after_reward", True) and t["outcome"] == "sl" and had_reward):
+                await _post_event(ch, t, _final_ev(t), trading.final_text(t), t["open_msg_id"], cur)
             t["status"] = "closed"
             t["closed_at"] = datetime.now(timezone.utc).isoformat()
     t["last_price"] = cur
@@ -2748,8 +4427,136 @@ async def monitor(context: ContextTypes.DEFAULT_TYPE):
 
 # ====================== Startup ======================
 
+# ====================== Auto-trading job ======================
+
+async def _st1_open(ch, pair: str, r: dict, ev: dict, price: float, today: str):
+    """Post one strategy signal (pending order) in the auto-trading channel."""
+    side, entry, tp, sl = ev["side"], ev["entry"], ev["tp"], ev["sl"]
+    draft = {"pair": pair, "symbol": trading.normalize_pair(pair)[1], "side": side,
+             "entry": entry, "tp": tp, "sl": sl, "rr": ev["rr"], "cancel": None, "riskfree": None,
+             "price": price, "order": trading.order_type(side, entry, price)}
+    async with LOCK:
+        t = create_trade(draft, ch, None)
+        t["auto"] = "st1"
+        t["fib"] = {"low": ev["low"], "high": ev["high"], "fr": list(strategy.FIB)}
+        t["day"] = ev.get("day")
+        t["tp_src"] = ev.get("tp_src", "liq")
+        t["liq"] = ev.get("liq")
+        t["win"] = [r["start"].astimezone(timezone.utc).isoformat(), r["end"].astimezone(timezone.utc).isoformat()]
+        try:
+            t["pending_msg_id"] = await _post_event(ch, t, "pending", trading.pending_text(t), None, price)
+        except Exception:
+            remove_trade(t["id"])
+            log.exception("st1 post failed for %s", pair)
+            return
+        settings().setdefault("st1_done", {})[f"{pair}|{ch['key']}"] = today
+        save()
+
+
+async def st1_job(context: ContextTypes.DEFAULT_TYPE):
+    """Every ST1_JOB_EVERY s: live price + candles + the LAST heatmap for every selected pair (all pairs at the
+    same time). Fills _ST1_LIVE for the status screen; inside the window it posts the pending order."""
+    s = settings()
+    now = datetime.now(strategy.TZ)
+    a, b = strategy.window(now, s["st1_start"], s["st1_end"])
+    inside = a <= now < b
+    # pending strategy orders: cancel at the end of the window, or when price already hit TP
+    for t in [x for x in trades() if x.get("auto") == "st1" and x["status"] in ("waiting", "pending")]:
+        try:
+            price = await trading.get_price(t["pair"])
+            if inside and (price is None or not _tp_reached(t, price)):
+                continue
+            async with LOCK:
+                c = get_channel(t["channel"])
+                if c and t["status"] in ("waiting", "pending"):
+                    await _cancel_on_tp(c, t, "st1_cancel")
+        except Exception:
+            log.exception("st1 cancel failed for trade %s", t.get("id"))
+    if not s.get("st1_on"):
+        return
+    chs = _st1_channels()
+    today = now.date().isoformat()
+    sess = await trading._sess()
+
+    async def one(pair: str):
+        try:
+            price = await trading.get_price(pair)
+            if price is None:
+                return
+            r = await strategy.check(sess, pair, now, s["st1_start"], s["st1_end"], price,
+                                     min_rows=_st1_min_rows(), cache_only=True)
+            ev = r.get("ev") or {}
+            _ST1_LIVE[pair] = {"ts": time.time(), "price": price, "inside": r["inside"],
+                               "ev": _st1_slim(ev), "liq_err": r.get("liq_err", "")}
+            if inside and chs and ev.get("state") == "signal":
+                done = settings().get("st1_done", {})
+                for ch in [c for c in chs if done.get(f"{pair}|{c['key']}") != today]:
+                    await _st1_open(ch, pair, r, ev, price, today)   # same signal in every selected channel
+        except Exception:
+            log.exception("st1 error on %s", pair)
+
+    await asyncio.gather(*(one(x) for x in list(s.get("st1_pairs") or [])))
+
+
+async def st1_liq_job(context: ContextTypes.DEFAULT_TYPE):
+    """Reads the CoinGlass heatmaps, one pair after the other, each when it is older than the interval set in
+    the bot (st1_liq_every). Separate from st1_job: a slow page never delays a signal."""
+    s = settings()
+    if not s.get("st1_on"):
+        return
+    now = datetime.now(strategy.TZ)
+    a, b = strategy.window(now, s["st1_start"], s["st1_end"])
+    every = _st1_liq_every() if a <= now < b else max(_st1_liq_every(), ST1_LIQ_OFF_WINDOW)
+    for pair in list(s.get("st1_pairs") or []):
+        if not strategy.liq_due(pair, every):
+            continue
+        try:
+            await strategy.fetch_liq(pair, fresh=True)
+        except Exception:
+            log.exception("st1 heatmap refresh failed for %s", pair)
+
+
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     log.error("unhandled error", exc_info=context.error)
+
+
+ONLINE_MIN_GAP = 120  # seconds: no second "online" message if the bot crashed and came back at once
+
+
+def _online_text() -> str:
+    pend, opn, _ = _counts()
+    return (
+        "🟢 <b>بات آنلاین شد!</b>\n\n"
+        "<blockquote>"
+        f"📅 {trading.fa_datetime()}\n"
+        f"📋 معاملات فعال  ·  <b>{pend + opn}</b>  ({pend} Pending · {opn} Open)\n"
+        f"📺 کانال‌ها  ·  <b>{len(channels())}</b>\n"
+        f"⟳ چک قیمت  ·  <b>هر {settings()['poll_seconds']} ثانیه</b>"
+        "</blockquote>\n\n"
+        "✨ مانیتور قیمت دوباره فعال شد و همه‌چیز آماده‌ی کار است.\n"
+        "🚀 سیگنال بعدی را بفرست!"
+    )
+
+
+async def notify_online(context: ContextTypes.DEFAULT_TYPE):
+    """Tell every owner and admin that the bot is back online (after start / restart)."""
+    st = settings()
+    if not st.get("online_msg_on", True):
+        return
+    now = time.time()
+    if now - float(st.get("online_msg_last_ts") or 0) < ONLINE_MIN_GAP:
+        return
+    st["online_msg_last_ts"] = now
+    save()
+    ids = list(dict.fromkeys(owner_ids() + list(db()["admins"])))
+    text = _online_text()
+    kb = M([[B("🏠 منوی اصلی", "menu:home")]])
+    for uid in ids:
+        try:
+            await BOT.send_message(uid, text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        except Exception as ex:  # blocked the bot / never pressed /start
+            log.warning("online notice to %s failed: %s", uid, ex)
+        await asyncio.sleep(0.1)
 
 
 async def post_init(app: Application):
@@ -2766,6 +4573,9 @@ async def post_init(app: Application):
     _reschedule_auto(app.job_queue)
     _reschedule_backup(app.job_queue)
     _catchup_auto(app.job_queue)
+    app.job_queue.run_repeating(st1_job, interval=ST1_JOB_EVERY, first=8, name="st1")
+    app.job_queue.run_repeating(st1_liq_job, interval=10, first=3, name="st1_liq")
+    app.job_queue.run_once(notify_online, 3)
 
 
 def main():
@@ -2779,7 +4589,11 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_handler(MessageHandler(filters.Document.ALL & filters.ChatType.PRIVATE, on_doc))
     app.add_error_handler(on_error)
-    db()  # open the database (and import data.json on first run)
+    try:
+        db()  # connect to PostgreSQL, create / upgrade the tables and load the state
+    except RuntimeError as ex:
+        raise SystemExit(str(ex))
+    trading.set_enabled_getter(lambda: settings().get("price_sources", {}))
     try:
         # Python 3.14+: no implicit event loop; create one for python-telegram-bot 21.x
         import asyncio
@@ -2790,8 +4604,9 @@ def main():
         app.run_polling()
     finally:
         try:
-            save()
-            get_conn().close()
+            save(full=True)
+            store.flush()
+            store.close()
         except Exception:
             pass
 

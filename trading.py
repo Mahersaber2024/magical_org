@@ -3,6 +3,7 @@ import html
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,11 @@ def fmt_step(s: float) -> str:
 
 _NUM = r"([\d][\d.,'’_ ]*)"
 _ENTRY = re.compile(r"^(?:int|entry|ent|en)\s*[:=]?\s*" + _NUM + "$", re.I)
+# «Int Market» (also Mkt / Now / M): enter right now at the live price instead of a pending order
+# The template line «Int -» (dash left as is) means market. Dash replaced by a number = pending.
+# An «Int» with nothing after it is NOT market (error), so it can't happen by accident.
+_MARKET = re.compile(r"^(?:int|entry|ent|en)\s*[:=]?\s*(?:market|mkt|mrk|now|m|مارکت|[-–—−]+)$", re.I)
+_INT_EMPTY = re.compile(r"^(?:int|entry|ent|en)\s*[:=]?$", re.I)
 _TP = re.compile(r"^(?:tp|take\s*profit)\s*[:=]?\s*" + _NUM + "$", re.I)
 _SL = re.compile(r"^(?:sl|stop(?:\s*loss)?)\s*[:=]?\s*" + _NUM + "$", re.I)
 # optional: «Cancel» alone (empty) = not set
@@ -132,13 +138,75 @@ def normalize_pair(raw: str):
     return s + "USDT", s
 
 
+# ---------- user-facing error messages (HTML, already escaped) ----------
+def _code(v) -> str:
+    return f"<code>{html.escape(str(v))}</code>"
+
+
+def _err_box(title: str, *parts) -> str:
+    return f"❌ <b>{html.escape(title)}</b>\n\n" + "\n\n".join(p for p in parts if p)
+
+
+def _bad(error: str, show_format: bool = False) -> dict:
+    return {"error": error, "show_format": show_format}
+
+
+def _odd_one_out(entry: float, tp: float, sl: float):
+    """The value that is ~5x+ off from the other two (which are close to each other): a lost/extra digit."""
+    v = {"e": entry, "t": tp, "s": sl}
+
+    def ratio(x, y):
+        return max(x, y) / min(x, y) if x > 0 and y > 0 else float("inf")
+
+    for k in v:
+        a, b = [x for x in v if x != k]
+        if ratio(v[a], v[b]) < 2 and ratio(v[k], v[a]) >= 5 and ratio(v[k], v[b]) >= 5:
+            return k
+    return None
+
+
+def _level_rows(entry, tp, sl, flag=None) -> str:
+    flag = flag or {}
+
+    def f(label, v, k):
+        note = f"  ← {html.escape(flag[k])}" if k in flag else ""
+        return f"{'⚠️' if k in flag else '▫️'} <b>{label}</b>  {_code(fmt_price(v))}{note}"
+
+    return "\n".join([f("Entry", entry, "e"), f("TP", tp, "t"), f("SL", sl, "s")])
+
+
+_ORDER_RULE = "🟢 LONG: <code>SL &lt; Entry &lt; TP</code>\n🔴 SHORT: <code>TP &lt; Entry &lt; SL</code>"
+
+
+def _order_error(entry: float, tp: float, sl: float) -> dict:
+    flag = {}
+    if tp == entry:
+        flag["t"] = "برابر Entry"
+    elif sl == entry:
+        flag["s"] = "برابر Entry"
+    elif tp > entry and sl > entry:
+        flag["t"] = flag["s"] = "بالاتر از Entry"
+    else:
+        flag["t"] = flag["s"] = "پایین‌تر از Entry"
+    if odd := _odd_one_out(entry, tp, sl):
+        flag[odd] = "غلط‌تایپی؟"
+    return _bad(_err_box("ترتیب قیمت‌ها درست نیست", _level_rows(entry, tp, sl, flag), _ORDER_RULE))
+
+
 def parse_signal(text: str):
+    """A signal dict, or {"error": html, "show_format": bool} when the message can't be accepted."""
     text = text.translate(_DIGITS).translate(_JUNK)
     lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
     symbol = entry = tp = sl = cancel = riskfree = None
+    market = int_empty = False
+    unknown = []
     for line in lines:
         try:
-            if m := _RISKFREE.match(line):
+            if _MARKET.match(line) and (symbol is not None or re.search(r"[^\w\s]|market|mkt|now", line, re.I)):
+                market = True  # (a bare first line like «INT» is still read as the symbol)
+            elif _INT_EMPTY.match(line) and symbol is not None:
+                int_empty = True
+            elif m := _RISKFREE.match(line):
                 riskfree = _num(m.group(1)) if m.group(1) else None
             elif m := _CANCEL.match(line):
                 cancel = _num(m.group(1)) if m.group(1) else None
@@ -150,28 +218,92 @@ def parse_signal(text: str):
                 sl = _num(m.group(1))
             elif symbol is None:
                 symbol = line
+            else:
+                unknown.append(line)
         except ValueError:
-            return "عدد نامعتبر در خط: " + line
-    if not symbol or entry is None or tp is None or sl is None:
-        return "فرمت درست نیست. باید نماد، Int، Tp و Sl را بفرستی."
+            return _bad(_err_box("عدد نامعتبر",
+                                 f"عدد این خط خراب است: {_code(line)}"), True)
+    if int_empty and entry is None and not market:
+        return _bad(_err_box("جلوی Int چیزی ننوشتی",
+                             "پندینگ: <code>Int 81000</code>\nمارکت: <code>Int -</code>"))
+    if not symbol or (entry is None and not market) or tp is None or sl is None:
+        def row(ok, label, val):
+            return f"{'✅' if ok else '❌'} <b>{label}</b>   {_code(val) if ok else '<i>پیدا نشد</i>'}"
+        rows = "\n".join([
+            row(bool(symbol), "نماد", symbol),
+            row(entry is not None or market, "Int", "مارکت" if market else fmt_price(entry) if entry is not None else ""),
+            row(tp is not None, "Tp", fmt_price(tp) if tp is not None else ""),
+            row(sl is not None, "Sl", fmt_price(sl) if sl is not None else ""),
+        ])
+        ign = ("⚠️ این خط‌ها را نشناختم (شاید غلط املایی دارند):\n" + "\n".join("▫️ " + _code(u) for u in unknown)
+               if unknown else None)
+        return _bad(_err_box("سیگنال ناقص است", rows, ign), True)
     pair, base = normalize_pair(symbol)
     if not pair:
-        return "نماد نامعتبر است."
+        return _bad(_err_box("نماد نامعتبر است", _code(symbol)), True)
+    if market:  # entry = live price (filled in by finalize_market); side comes from TP vs SL
+        if tp == sl:
+            return _bad(_err_box("TP و SL برابرند", _code(fmt_price(tp))))
+        return {"pair": pair, "symbol": base, "side": "LONG" if tp > sl else "SHORT",
+                "entry": None, "tp": tp, "sl": sl, "rr": None, "cancel": None,
+                "riskfree": riskfree, "market": True}
     if tp > entry > sl:
         side = "LONG"
     elif tp < entry < sl:
         side = "SHORT"
     else:
-        return "ترتیب قیمت‌ها منطقی نیست (LONG: SL<Entry<TP | SHORT: TP<Entry<SL)."
+        return _order_error(entry, tp, sl)
     if cancel is not None and abs(cancel - entry) < 1e-12:
-        return "Cancel نباید با Entry برابر باشد."
+        return _bad(_err_box("Cancel با Entry برابر است",
+                             _code(fmt_price(entry))))
     if riskfree is not None and (err := riskfree_check(side, entry, tp, riskfree)):
-        return err
+        return _bad(_err_box("RiskFree درست نیست", html.escape(err)))
     risk = abs(entry - sl)
     rr = round(abs(tp - entry) / risk, 2)
     return {"pair": pair, "symbol": base, "side": side,
             "entry": entry, "tp": tp, "sl": sl, "rr": rr, "cancel": cancel,
             "riskfree": riskfree}
+
+
+# ====================== Market entry ======================
+# A market signal skips Pending: Entry = the live price, the position opens at once.
+
+def finalize_market(d: dict, price: float):
+    """Turn draft `d` into a market-entry signal at `price`. Error text, or None (d updated)."""
+    side, tp, sl = d["side"], d["tp"], d["sl"]
+    if side == "LONG" and not sl < price < tp:
+        return f"قیمت فعلی ({fmt_price(price)}) باید بین SL و TP باشد (LONG: SL < قیمت < TP)."
+    if side == "SHORT" and not tp < price < sl:
+        return f"قیمت فعلی ({fmt_price(price)}) باید بین TP و SL باشد (SHORT: TP < قیمت < SL)."
+    rf = d.get("riskfree")
+    if rf is not None and (err := riskfree_check(side, price, tp, rf)):
+        return err
+    d.update(entry=price, price=price, market=True, order="market", cancel=None,
+             rr=round(abs(tp - price) / (abs(price - sl) or 1e-12), 2))
+    return None
+
+
+def market_text(t, when: datetime = None):
+    """Single post of a market entry (there is no Pending post): details + Opened."""
+    long_ = t["side"] == "LONG"
+    return (
+        f"{'🟢' if long_ else '🔴'} <b>{_head(t)}</b>  ·  Market {'Buy' if long_ else 'Sell'} ⚡\n"
+        f"{LINE}\n"
+        f"Entry   {fmt_price(t['entry'])}  ·  Market\n"
+        f"TP   {fmt_price(t['tp'])}\n"
+        f"SL   {fmt_price(t['sl'])}\n"
+        + (f"RiskFree   {fmt_price(t['riskfree'])}\n" if t.get("riskfree") is not None else "")
+        + f"R/R   {fmt_rr(t['rr'])}\n"
+        f"{LINE}\n"
+        + (f"Position {t['no']}  ·  Opened✅\n" if t.get("no") else "")
+        + f"{fa_datetime(when)}"
+    )
+
+
+def market_open_text(t):
+    """Reply under the Pending post when the user taps «Market»: Entry moved to the live price."""
+    return (f"Position {t['no']}  ·  Opened✅\n"
+            f"Market ⚡  Entry {fmt_price(t['entry'])}  ·  R/R {fmt_rr(t['rr'])}")
 
 
 # ====================== Cancel level (optional, per signal) ======================
@@ -225,14 +357,68 @@ def riskfree_reached(t, price: float) -> bool:
 
 logger = logging.getLogger(__name__)
 
-_PROVIDERS = [
-    ("https://api.binance.com/api/v3/ticker/price", lambda j: j["price"]),
-    ("https://fapi.binance.com/fapi/v1/ticker/price", lambda j: j["price"]),
-    ("https://api.bybit.com/v5/market/tickers?category=linear",
-     lambda j: j["result"]["list"][0]["lastPrice"]),
-    ("https://api.bybit.com/v5/market/tickers?category=spot",
-     lambda j: j["result"]["list"][0]["lastPrice"]),
+# Priority order = list order: enabled sources are tried one by one until one answers.
+PROVIDERS = [
+    {"id": "binance_fut", "name": "Binance Futures",
+     "url": "https://fapi.binance.com/fapi/v1/ticker/price",
+     "pick": lambda j: j["price"]},
+    {"id": "binance_spot", "name": "Binance Spot",
+     "url": "https://api.binance.com/api/v3/ticker/price",
+     "pick": lambda j: j["price"]},
+    {"id": "bybit_linear", "name": "Bybit Linear",
+     "url": "https://api.bybit.com/v5/market/tickers?category=linear",
+     "pick": lambda j: j["result"]["list"][0]["lastPrice"]},
+    {"id": "bybit_spot", "name": "Bybit Spot",
+     "url": "https://api.bybit.com/v5/market/tickers?category=spot",
+     "pick": lambda j: j["result"]["list"][0]["lastPrice"]},
 ]
+
+# Default state when the admin has never toggled a source: only the first one is on.
+DEFAULT_ON = {"binance_fut"}
+
+
+def src_on(m: dict, pid: str) -> bool:
+    """Is source `pid` on, given the saved map `m` (falls back to the default)."""
+    return bool(m.get(pid, pid in DEFAULT_ON))
+
+# Runtime stats per source (in memory, reset on restart or from the admin panel).
+STATS = {}
+LAST_USED = {"id": None, "pair": None, "ts": 0.0, "ms": None}
+_enabled_getter = None  # callable -> dict {provider_id: bool}; set by the bot (stored in settings)
+
+
+def _blank_stats() -> dict:
+    return {"ok": 0, "fail": 0, "price": None, "ms": None, "ts": 0.0,
+            "pair": "", "err": "", "last_ok_ts": 0.0}
+
+
+def reset_stats():
+    STATS.clear()
+    for p in PROVIDERS:
+        STATS[p["id"]] = _blank_stats()
+    LAST_USED.update(id=None, pair=None, ts=0.0, ms=None)
+
+
+reset_stats()
+
+
+def set_enabled_getter(fn):
+    global _enabled_getter
+    _enabled_getter = fn
+
+
+def is_enabled(pid: str) -> bool:
+    if _enabled_getter is None:
+        return pid in DEFAULT_ON
+    try:
+        return src_on(_enabled_getter(), pid)
+    except Exception:
+        return pid in DEFAULT_ON
+
+
+def provider_name(pid) -> str:
+    return next((p["name"] for p in PROVIDERS if p["id"] == pid), "—")
+
 
 _session = None
 
@@ -244,19 +430,54 @@ async def _sess():
     return _session
 
 
-async def get_price(pair: str):
+async def _fetch(p: dict, pair: str):
+    """One request to one source -> (price | None, ms, error text). Always records stats."""
     s = await _sess()
-    for url, pick in _PROVIDERS:
-        full = url + ("&" if "?" in url else "?") + f"symbol={pair}"
-        try:
-            async with s.get(full) as r:
-                if r.status != 200:
-                    continue
-                return float(pick(await r.json()))
-        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError, ValueError):
+    url = p["url"] + ("&" if "?" in p["url"] else "?") + f"symbol={pair}"
+    st = STATS.setdefault(p["id"], _blank_stats())
+    t0 = time.perf_counter()
+    price, err = None, ""
+    try:
+        async with s.get(url) as r:
+            if r.status != 200:
+                err = f"HTTP {r.status}"
+            else:
+                price = float(p["pick"](await r.json()))
+    except asyncio.TimeoutError:
+        err = "Timeout"
+    except aiohttp.ClientError:
+        err = "Network error"
+    except (KeyError, IndexError):
+        err = "Symbol not found"
+    except (ValueError, TypeError):
+        err = "Bad data"
+    ms = int((time.perf_counter() - t0) * 1000)
+    now = time.time()
+    st.update(ms=ms, ts=now, pair=pair)
+    if price is not None:
+        st.update(ok=st["ok"] + 1, price=price, err="", last_ok_ts=now)
+    else:
+        st.update(fail=st["fail"] + 1, err=err)
+    return price, ms, err
+
+
+async def get_price(pair: str):
+    for p in PROVIDERS:
+        if not is_enabled(p["id"]):
             continue
+        price, ms, _err = await _fetch(p, pair)
+        if price is not None:
+            LAST_USED.update(id=p["id"], pair=pair, ts=time.time(), ms=ms)
+            return price
     logger.warning("no price for %s", pair)
     return None
+
+
+async def probe_all(pair: str) -> list:
+    """Query EVERY source (even disabled ones) at once, for the admin panel's live test."""
+    res = await asyncio.gather(*(_fetch(p, pair) for p in PROVIDERS))
+    return [{"id": p["id"], "name": p["name"], "price": r[0], "ms": r[1], "err": r[2]}
+            for p, r in zip(PROVIDERS, res)]
 
 
 # ====================== Channel post templates ======================
